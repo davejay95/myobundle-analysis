@@ -1,0 +1,629 @@
+"""
+================================================================================
+ MYOBUNDLE CALCIUM & KINEMATICS ANALYSIS
+================================================================================
+
+  ANALYSIS 1 : "wave"        Spatiotemporal calcium wave (zonal kymograph) + kinematics
+  ANALYSIS 2 : "constriction" Multi-node global constriction & axial strain (ACh)
+  ANALYSIS 3 : "kinematics"  Single-midpoint radial/angular displacement (Glutamate)
+
+HOW TO RUN  (in VS Code)
+  1. Install the libraries once:
+         pip install -r requirements.txt
+     (tkinter ships with standard Python; on Linux: sudo apt install python3-tk)
+  2. Run:  python myobundle_analysis.py
+  3. Pick an analysis from the menu, select the image folder, choose an output folder.
+
+IMAGE FILE NAMING
+  Each analysis looks for a filename pattern. If no files match the default,
+  you'll be prompted to type a custom one (e.g. *.png or Tracking*.png).
+  Frames are ordered by the numbers in their names (frame_2 before frame_10).
+
+See README.md for the method, sign conventions and outputs.
+================================================================================
+"""
+
+import os
+import glob
+import re
+import sys
+from contextlib import contextmanager
+
+import cv2
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+
+# tkinter is only used for the convenience file/folder dialogs.
+try:
+    import tkinter as tk
+    from tkinter import filedialog, simpledialog
+    _HAS_TK = True
+except Exception:
+    _HAS_TK = False
+
+
+# ==========================================================================
+# SHARED PARAMETERS  (edit these if your acquisition settings differ)
+# ==========================================================================
+FPS = 15.0                 # frames per second of your recording
+PIXEL_TO_UM_RATIO = 2.49   # microns per pixel
+NUM_ZONES = 5              # number of longitudinal zones (used by "wave" analysis)
+
+# Identical Farneback parameters used by every analysis.
+_FARNEBACK = dict(pyr_scale=0.5, levels=3, winsize=15,
+                  iterations=3, poly_n=5, poly_sigma=1.2, flags=0)
+
+
+# ==========================================================================
+# TKINTER / INPUT HELPERS
+# ==========================================================================
+@contextmanager
+def _hidden_root():
+    """Yield a hidden, top-most Tk root and guarantee it is destroyed."""
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        yield root
+    finally:
+        root.destroy()
+
+
+def pick_folder(prompt_title, must_exist=True):
+    if _HAS_TK:
+        with _hidden_root():
+            path = filedialog.askdirectory(title=prompt_title)
+        if path:
+            return path
+    path = input(f"\n{prompt_title}\nEnter folder path: ").strip().strip('"').strip("'")
+    if must_exist and not os.path.isdir(path):
+        raise ValueError(f"Folder does not exist: {path}")
+    return path
+
+
+def ask_text(prompt_title, default_value):
+    if _HAS_TK:
+        with _hidden_root():
+            val = simpledialog.askstring(prompt_title, prompt_title, initialvalue=default_value)
+        if val:
+            return val
+    val = input(f"{prompt_title} [default: {default_value}]: ").strip()
+    return val if val else default_value
+
+
+def ask_axis_orientation():
+    """Ask whether the 0-degree reference axis runs horizontally or vertically.
+
+    The axis passes through the BUNDLE'S resting position (its frame-0 centroid),
+    not the image center.
+      horizontal -> axis runs left-right; motion ABOVE it is positive.
+      vertical   -> axis runs top-bottom; motion to the RIGHT is positive.
+    """
+    if _HAS_TK:
+        with _hidden_root():
+            val = simpledialog.askstring(
+                "Reference axis orientation",
+                "Reference axis for 0 degrees (runs through the bundle's resting position):\n\n"
+                "Type 'h' for HORIZONTAL axis (above = +, below = -)\n"
+                "Type 'v' for VERTICAL axis   (right = +, left = -)",
+                initialvalue="h",
+            )
+    else:
+        val = input(
+            "\nReference axis for 0 degrees (runs through the bundle's resting position):\n"
+            "  h = HORIZONTAL axis (above = +, below = -)\n"
+            "  v = VERTICAL axis   (right = +, left = -)\n"
+            "Enter h or v [default: h]: "
+        ).strip()
+    if val and val.strip().lower().startswith("v"):
+        print("Reference axis: VERTICAL, through bundle rest position (right = +, left = -).")
+        return "vertical"
+    print("Reference axis: HORIZONTAL, through bundle rest position (above = +, below = -).")
+    return "horizontal"
+
+
+def _natural_key(path):
+    """Sort key that compares the numbers in a file name as numbers,
+    so frame_2.png comes before frame_10.png."""
+    name = os.path.basename(path)
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
+
+
+def _find_frames(image_dir, pattern):
+    return sorted(glob.glob(os.path.join(image_dir, pattern)), key=_natural_key)
+
+
+def load_image_paths(image_dir, default_pattern):
+    """Find image frames in a folder, prompting for a pattern if needed."""
+    pattern = default_pattern
+    paths = _find_frames(image_dir, pattern)
+    if not paths:
+        print(f"\nNo images found in '{image_dir}' matching pattern: {pattern}")
+        print("Files present (first 10):")
+        for f in sorted(os.listdir(image_dir))[:10]:
+            print("   ", f)
+        pattern = ask_text("No matches. Enter a filename pattern (wildcards allowed)", "*.png")
+        paths = _find_frames(image_dir, pattern)
+    if not paths:
+        raise ValueError(f"Still no images found in '{image_dir}' with pattern '{pattern}'.")
+    if len(paths) < 2:
+        raise ValueError(f"Only one frame matches '{pattern}'; at least two are needed.")
+    print(f"Successfully identified {len(paths)} frames "
+          f"({os.path.basename(paths[0])} ... {os.path.basename(paths[-1])}).")
+    return paths
+
+
+def read_baseline_frame(path):
+    frame0 = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    if frame0 is None:
+        raise ValueError(f"CRITICAL ERROR: OpenCV failed to read '{os.path.basename(path)}'. "
+                         "File may be corrupted or 0 bytes.")
+    if frame0.ndim != 2:
+        raise ValueError(f"CRITICAL ERROR: Expected a 2D image, got {frame0.ndim} dimensions.")
+    return frame0
+
+
+def read_frame(path, shape):
+    """Read a later frame as grayscale and check it matches frame 0's size."""
+    frame = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    if frame is None:
+        raise ValueError(f"OpenCV failed to read '{os.path.basename(path)}'. "
+                         "File may be corrupted or 0 bytes.")
+    if frame.shape != shape:
+        raise ValueError(f"'{os.path.basename(path)}' is {frame.shape[1]}x{frame.shape[0]} px, "
+                         f"but frame 0 is {shape[1]}x{shape[0]} px. All frames must be the same size.")
+    return frame
+
+
+def get_output_dir(image_dir):
+    """Choose where to save CSV + plots. Defaults to a 'results' subfolder."""
+    out = ""
+    if _HAS_TK:
+        with _hidden_root():
+            out = filedialog.askdirectory(
+                title="Select OUTPUT folder (Cancel = use a 'results' subfolder)")
+    out_dir = out or os.path.join(image_dir, "results")
+    os.makedirs(out_dir, exist_ok=True)
+    print(f"Output folder: {out_dir}")
+    return out_dir
+
+
+# ==========================================================================
+# SHARED ANALYSIS HELPERS
+# ==========================================================================
+def setup_analysis(title, default_pattern):
+    """Run the common setup for every analysis: folder -> frames -> axis -> output."""
+    image_dir = pick_folder(f"Select the IMAGE folder for the {title} analysis")
+    image_paths = load_image_paths(image_dir, default_pattern)
+    axis_orientation = ask_axis_orientation()
+    out_dir = get_output_dir(image_dir)
+    frame0 = read_baseline_frame(image_paths[0])
+    return image_paths, axis_orientation, out_dir, frame0
+
+
+def compute_baseline_geometry(frame0):
+    """Otsu-threshold frame 0 and return (pts, centroid, axis_vec, norm_vec) via PCA."""
+    _, thresh = cv2.threshold(frame0, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    coords = np.column_stack(np.where(thresh > 0))
+    if len(coords) == 0:
+        raise ValueError("CRITICAL ERROR: Frame 0 is completely black.")
+    pts = coords[:, ::-1].astype(np.float64)          # swap (row, col) -> (x, y)
+    mean, eigenvectors = cv2.PCACompute(pts, mean=None)
+    centroid = np.array([mean[0, 0], mean[0, 1]])
+    return pts, centroid, eigenvectors[0], eigenvectors[1]
+
+
+def orient_normal(norm_vec, axis_orientation):
+    """Fix the sign of the PCA short axis (PCA returns it with an arbitrary sign),
+    so positive radial displacement points to the same side as a positive angle:
+    to the RIGHT for a vertical reference axis, UP for a horizontal one."""
+    v = np.asarray(norm_vec, dtype=np.float64)
+    if axis_orientation == "vertical":
+        primary, fallback = v[0], -v[1]       # right, then up
+    else:
+        primary, fallback = -v[1], v[0]       # up (image y grows downward), then right
+    key = primary if abs(primary) > 1e-9 else fallback
+    return -v if key < 0 else v
+
+
+def farneback(prev, curr):
+    """Dense Farneback optical flow with the shared parameter set."""
+    return cv2.calcOpticalFlowFarneback(prev, curr, None, **_FARNEBACK)
+
+
+def signed_angle_deg(px, py, rest_x, rest_y, axis_orientation, disp, length_um):
+    """Bending angle (deg), signed by which side of the bundle rest axis the point sits on."""
+    if axis_orientation == "vertical":
+        sign = 1.0 if px >= rest_x else -1.0
+    else:  # horizontal (image-Y grows downward, so above rest = positive)
+        sign = 1.0 if py <= rest_y else -1.0
+    return sign * np.degrees(np.arctan(2 * abs(disp) / length_um))
+
+
+def save_csv(out_dir, name, data_dict):
+    csv_path = os.path.join(out_dir, name)
+    pd.DataFrame(data_dict).to_csv(csv_path, index=False)
+    print(f"Data saved to: {csv_path}")
+
+
+def save_excel(out_dir, name, sheets):
+    """Write an Excel workbook: one sheet per (sheet_name, data_dict) pair."""
+    xlsx_path = os.path.join(out_dir, name)
+    try:
+        with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+            for sheet_name, data in sheets:
+                pd.DataFrame(data).to_excel(writer, sheet_name=sheet_name[:31], index=False)
+    except ImportError:
+        print("Excel export skipped: install openpyxl with  pip install openpyxl")
+        return
+    print(f"Excel saved to: {xlsx_path}")
+
+
+def save_fig(fig, out_dir, name):
+    png_path = os.path.join(out_dir, name)
+    fig.savefig(png_path, dpi=150, bbox_inches="tight")
+    print(f"Plot saved to: {png_path}")
+    plt.show()
+
+
+# ==========================================================================
+# ANALYSIS 1 : SPATIOTEMPORAL CALCIUM WAVE  (kymograph + kinematics)
+# ==========================================================================
+def run_wave_analysis():
+    print("\n=== ANALYSIS: Spatiotemporal Calcium Wave (kymograph) ===")
+    image_paths, axis_orientation, out_dir, frame0 = setup_analysis(
+        "WAVE", "C2C12-GCAMP+MN-Chronos+DRG-RCAMP_DIV18_10x_glut_*.png")
+
+    # ---- Baseline & spatial map ----
+    pts, centroid, axis_vec, norm_vec = compute_baseline_geometry(frame0)
+    norm_vec = orient_normal(norm_vec, axis_orientation)
+
+    bottom_point = pts[np.argmax(pts[:, 1])]
+    # PCA returns the long axis with an arbitrary sign. Point it away from the
+    # bottom pole so distances measured from that pole come out positive.
+    if np.dot(bottom_point - centroid, axis_vec) > 0:
+        axis_vec = -axis_vec
+    bottom_proj = np.dot(bottom_point - centroid, axis_vec)
+
+    dist_from_bottom = np.dot(pts - centroid, axis_vec) - bottom_proj
+    bundle_length_pixels = np.max(dist_from_bottom)
+    bundle_length_um = bundle_length_pixels * PIXEL_TO_UM_RATIO
+    zone_bins = np.linspace(0, bundle_length_pixels + 1e-5, NUM_ZONES + 1)
+
+    print(f"Baseline Length: {bundle_length_um:.2f} um")
+    print(f"Spatial Map: {NUM_ZONES} longitudinal zones from the bottom pole.")
+    if abs(axis_vec[1]) < abs(axis_vec[0]):
+        print("WARNING: the bundle runs more horizontally than vertically. Zone 1 starts at the "
+              "bundle's LOWEST pixel, which is not a pole for a horizontal bundle. Rotate the "
+              "images so the MN end is at the bottom.")
+
+    # ---- Dual analysis loop ----
+    time_data, linear_disp_data, angular_disp_data = [], [], []
+    zone_intensity_data = [[] for _ in range(NUM_ZONES)]
+
+    prev_frame = frame0
+    midpoint_y, midpoint_x = int(centroid[1]), int(centroid[0])
+    rest_x, rest_y = float(centroid[0]), float(centroid[1])
+    tracked_x, tracked_y = float(midpoint_x), float(midpoint_y)
+
+    print("Analyzing kinematics + spatiotemporal wave (this can take several minutes)...")
+    for i in range(1, len(image_paths)):
+        curr_frame = read_frame(image_paths[i], frame0.shape)
+        flow = farneback(prev_frame, curr_frame)
+
+        flow_vector = flow[midpoint_y, midpoint_x]
+        perp_disp_um = np.dot(flow_vector, norm_vec) * PIXEL_TO_UM_RATIO
+        current_linear_disp = (linear_disp_data[-1] + perp_disp_um) if linear_disp_data else perp_disp_um
+
+        tracked_x += flow_vector[0]
+        tracked_y += flow_vector[1]
+        theta_deg = signed_angle_deg(tracked_x, tracked_y, rest_x, rest_y,
+                                     axis_orientation, current_linear_disp, bundle_length_um)
+
+        _, curr_thresh = cv2.threshold(curr_frame, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        curr_y, curr_x = np.nonzero(curr_thresh)
+
+        if len(curr_x) > 0:
+            curr_pts = np.column_stack((curr_x, curr_y))
+            curr_dist = np.dot(curr_pts - centroid, axis_vec) - bottom_proj
+            pixel_zones = np.clip(np.digitize(curr_dist, zone_bins) - 1, 0, NUM_ZONES - 1)
+            curr_intensities = curr_frame[curr_y, curr_x]
+            for z in range(NUM_ZONES):
+                mask = (pixel_zones == z)
+                zone_intensity_data[z].append(np.mean(curr_intensities[mask]) if np.any(mask) else 0)
+        else:
+            for z in range(NUM_ZONES):
+                zone_intensity_data[z].append(0)
+
+        time_data.append(i / FPS)
+        linear_disp_data.append(current_linear_disp)
+        angular_disp_data.append(theta_deg)
+        prev_frame = curr_frame
+
+    # ---- Smoothing & export ----
+    SMOOTHING_WINDOW = int(round(3.0 * FPS))  # 3.0 s trailing rolling average (45 frames at 15 fps)
+    smoothed_zones = [
+        pd.Series(zone_intensity_data[z]).rolling(window=SMOOTHING_WINDOW, min_periods=1).mean().tolist()
+        for z in range(NUM_ZONES)
+    ]
+
+    data_dict = {
+        "Time (s)": time_data,
+        "Radial_Displacement_um": linear_disp_data,
+        "Angular_Bending_deg": angular_disp_data,
+    }
+    for z in range(NUM_ZONES):
+        data_dict[f"Zone_{z+1}_Smoothed"] = smoothed_zones[z]
+    save_csv(out_dir, "Glutamate_Wave_Master_Output.csv", data_dict)
+
+    # ---- 4-panel figure ----
+    fig = plt.figure(figsize=(14, 18))
+    gs = fig.add_gridspec(4, 1, height_ratios=[1, 1, 1, 1.2])
+    colors = cm.plasma(np.linspace(0, 0.9, NUM_ZONES))
+    labels = [f"Zone {z + 1}" for z in range(NUM_ZONES)]
+    labels[0] += " (MN Pole)"
+    labels[-1] += " (Top Pole)"
+    mid_zone = NUM_ZONES // 2
+    zones_to_plot = sorted({0, mid_zone, NUM_ZONES - 1})   # both poles + midpoint
+
+    ax1 = fig.add_subplot(gs[0])
+    ax1.set_ylabel("Radial Disp. (um)", color="tab:blue")
+    ax1.plot(time_data, linear_disp_data, color="tab:blue", linewidth=2)
+    ax1.tick_params(axis="y", labelcolor="tab:blue")
+    ax1b = ax1.twinx()
+    ax1b.set_ylabel("Angle (Deg)", color="tab:red")
+    ax1b.plot(time_data, angular_disp_data, color="tab:red", linewidth=2, linestyle="--")
+    ax1b.axhline(0, color="gray", linewidth=1, alpha=0.7)
+    ax1b.tick_params(axis="y", labelcolor="tab:red")
+    ax1.set_title("A. Structural Kinematics (Asymmetric Bending)")
+    ax1.grid(True, linestyle=":", alpha=0.6)
+
+    ax2 = fig.add_subplot(gs[1], sharex=ax1)
+    for z in zones_to_plot:
+        ax2.plot(time_data, smoothed_zones[z], color=colors[z], linewidth=3, label=labels[z])
+    ax2.set_ylabel("Smoothed GCaMP Intensity")
+    ax2.set_title("B. Calcium Wave: Extreme Poles and Midpoint")
+    ax2.legend(loc="lower right")
+    ax2.grid(True, linestyle=":", alpha=0.6)
+
+    ax3 = fig.add_subplot(gs[2], sharex=ax1)
+    y_offset_step = 25
+    for idx, z in enumerate(zones_to_plot):
+        offset_data = np.array(smoothed_zones[z]) + (idx * y_offset_step)
+        ax3.plot(time_data, offset_data, color=colors[z], linewidth=3)
+        ax3.text(time_data[-1] + 2, offset_data[-1], f"Zone {z+1}",
+                 color=colors[z], va="center", fontweight="bold")
+    ax3.set_ylabel("Fluorescence (Stacked)")
+    ax3.set_title("C. Calcium Wave: Stacked Waterfall (Temporal Delay Isolation)")
+    ax3.grid(True, linestyle=":", alpha=0.6)
+
+    ax4 = fig.add_subplot(gs[3], sharex=ax1)
+    heatmap_data = np.array(smoothed_zones)
+    cax = ax4.imshow(heatmap_data, aspect="auto", cmap="viridis",
+                     extent=[time_data[0], time_data[-1], NUM_ZONES, 0],
+                     interpolation="bilinear")
+    ax4.set_xlabel("Time (s)")
+    ax4.set_ylabel("Spatial Zone")
+    ax4.set_yticks(np.arange(0.5, NUM_ZONES, 1))
+    tick_labels = []
+    for z in range(NUM_ZONES):
+        text = labels[z] + (" (Midpoint)" if z == mid_zone and z not in (0, NUM_ZONES - 1) else "")
+        # zones shown in panels B and C are bold
+        tick_labels.append(r"$\bf{" + text.replace(" ", r"\ ") + "}$" if z in zones_to_plot else text)
+    ax4.set_yticklabels(tick_labels)
+    ax4.set_title("D. Action Potential Kymograph (Continuous Spatial Heatmap)")
+    fig.colorbar(cax, ax=ax4, orientation="horizontal", pad=0.2, label="Smoothed GCaMP Intensity")
+    fig.tight_layout()
+
+    save_excel(out_dir, "Glutamate_Wave_Master_Output.xlsx", [
+        ("All_Data", data_dict),
+        ("A_Kinematics", {"Time (s)": time_data,
+                          "Radial_Displacement_um": linear_disp_data,
+                          "Angular_Bending_deg": angular_disp_data}),
+        ("B_Zones_" + "_".join(str(z + 1) for z in zones_to_plot), {"Time (s)": time_data,
+                           **{labels[z]: smoothed_zones[z] for z in zones_to_plot}}),
+        ("C_Waterfall", {"Time (s)": time_data,
+                         **{f"{labels[z]} (+{idx * y_offset_step} offset)":
+                            list(np.array(smoothed_zones[z]) + idx * y_offset_step)
+                            for idx, z in enumerate(zones_to_plot)}}),
+        ("D_Kymograph", {"Time (s)": time_data,
+                         **{f"Zone_{z+1}_Smoothed": smoothed_zones[z] for z in range(NUM_ZONES)}}),
+    ])
+    save_fig(fig, out_dir, "Glutamate_Wave_4panel.png")
+
+
+# ==========================================================================
+# ANALYSIS 2 : MULTI-NODE GLOBAL CONSTRICTION & STRAIN  (ACh)
+# ==========================================================================
+def run_constriction_analysis():
+    print("\n=== ANALYSIS: Global Constriction & Axial Strain (ACh) ===")
+    image_paths, axis_orientation, out_dir, frame0 = setup_analysis(
+        "CONSTRICTION", "C2C12-GCAMP+MN-Chronos+DRG-RCAMP_DIV18_10x_ach_*.png")
+
+    pts, centroid, axis_vec, norm_vec = compute_baseline_geometry(frame0)
+
+    proj_norm = np.dot(pts - centroid, norm_vec)
+    p_top = pts[np.argmax(proj_norm)].copy()
+    p_bot = pts[np.argmin(proj_norm)].copy()
+    proj_axis = np.dot(pts - centroid, axis_vec)
+    p_right = pts[np.argmax(proj_axis)].copy()
+    p_left = pts[np.argmin(proj_axis)].copy()
+    p_mid = centroid.copy()
+
+    baseline_thickness_um = np.linalg.norm(p_top - p_bot) * PIXEL_TO_UM_RATIO
+    baseline_length_um = np.linalg.norm(p_right - p_left) * PIXEL_TO_UM_RATIO
+    print(f"Baseline Thickness: {baseline_thickness_um:.2f} um")
+    print(f"Baseline Length: {baseline_length_um:.2f} um")
+
+    time_data, constriction_data, strain_data, angular_disp_data = [], [], [], []
+    prev_frame = frame0
+    rest_x, rest_y = float(centroid[0]), float(centroid[1])
+
+    def get_flow(flow_img, p):
+        x = int(np.clip(p[0], 0, flow_img.shape[1] - 1))
+        y = int(np.clip(p[1], 0, flow_img.shape[0] - 1))
+        return flow_img[y, x]
+
+    print("Analyzing global constriction kinematics (this can take several minutes)...")
+    for i in range(1, len(image_paths)):
+        curr_frame = read_frame(image_paths[i], frame0.shape)
+        flow = farneback(prev_frame, curr_frame)
+        p_top += get_flow(flow, p_top)
+        p_bot += get_flow(flow, p_bot)
+        p_right += get_flow(flow, p_right)
+        p_left += get_flow(flow, p_left)
+        p_mid += get_flow(flow, p_mid)
+
+        current_thickness = np.linalg.norm(p_top - p_bot) * PIXEL_TO_UM_RATIO
+        constriction_um = baseline_thickness_um - current_thickness
+
+        current_length = np.linalg.norm(p_right - p_left) * PIXEL_TO_UM_RATIO
+        strain_pct = ((baseline_length_um - current_length) / baseline_length_um) * 100
+
+        perp_disp_um = np.dot((p_mid - centroid), norm_vec) * PIXEL_TO_UM_RATIO
+        theta_deg = signed_angle_deg(p_mid[0], p_mid[1], rest_x, rest_y,
+                                     axis_orientation, perp_disp_um, baseline_length_um)
+
+        time_data.append(i / FPS)
+        constriction_data.append(constriction_um)
+        strain_data.append(strain_pct)
+        angular_disp_data.append(theta_deg)
+        prev_frame = curr_frame
+
+    save_csv(out_dir, "ACh_kinematics_output.csv", {
+        "Time (s)": time_data,
+        "Transverse_Constriction_um": constriction_data,
+        "Axial_Strain_Pct": strain_data,
+        "Angular_Bending_deg": angular_disp_data,
+    })
+
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 10), sharex=True)
+    ax1.plot(time_data, constriction_data, color="purple", linewidth=2)
+    ax1.set_ylabel("Transverse Constriction (um)")
+    ax1.set_title("ACh Response: Global Tissue Constriction & Strain Profile")
+    ax1.grid(True, linestyle=":", alpha=0.6)
+    ax2.plot(time_data, strain_data, color="green", linewidth=2)
+    ax2.set_ylabel("Axial Strain (%)")
+    ax2.grid(True, linestyle=":", alpha=0.6)
+    ax3.plot(time_data, angular_disp_data, color="red", linewidth=2, linestyle="--")
+    ax3.axhline(0, color="gray", linewidth=1, alpha=0.7)
+    ax3.set_xlabel("Time (s)")
+    ax3.set_ylabel("Angular Bending (Degrees)")
+    ax3.set_ylim(-10, 10)
+    ax3.grid(True, linestyle=":", alpha=0.6)
+    fig.tight_layout()
+
+    save_excel(out_dir, "ACh_kinematics_output.xlsx", [
+        ("All_Data", {"Time (s)": time_data,
+                      "Transverse_Constriction_um": constriction_data,
+                      "Axial_Strain_Pct": strain_data,
+                      "Angular_Bending_deg": angular_disp_data}),
+        ("1_Constriction", {"Time (s)": time_data, "Transverse_Constriction_um": constriction_data}),
+        ("2_Axial_Strain", {"Time (s)": time_data, "Axial_Strain_Pct": strain_data}),
+        ("3_Angular_Bending", {"Time (s)": time_data, "Angular_Bending_deg": angular_disp_data}),
+    ])
+    save_fig(fig, out_dir, "ACh_constriction_3panel.png")
+
+
+# ==========================================================================
+# ANALYSIS 3 : SINGLE-MIDPOINT RADIAL / ANGULAR DISPLACEMENT  (Glutamate)
+# ==========================================================================
+def run_kinematics_analysis():
+    print("\n=== ANALYSIS: Midpoint Radial/Angular Displacement (Glutamate) ===")
+    image_paths, axis_orientation, out_dir, frame0 = setup_analysis(
+        "KINEMATICS", "Tracking*.png")
+
+    pts, centroid_f, axis_vec, norm_vec = compute_baseline_geometry(frame0)
+    norm_vec = orient_normal(norm_vec, axis_orientation)
+    centroid = (int(centroid_f[0]), int(centroid_f[1]))
+
+    projections = np.dot(pts - centroid_f, axis_vec)
+    bundle_length_pixels = np.max(projections) - np.min(projections)
+    bundle_length_um = bundle_length_pixels * PIXEL_TO_UM_RATIO
+    print(f"Baseline Tissue Length Inferred: {bundle_length_um:.2f} um")
+
+    time_data, linear_disp_data, angular_disp_data = [], [], []
+    prev_frame = frame0
+    midpoint_y, midpoint_x = centroid[1], centroid[0]
+    rest_x, rest_y = float(centroid[0]), float(centroid[1])
+    tracked_x, tracked_y = float(midpoint_x), float(midpoint_y)
+
+    print("Analyzing kinematics frame by frame (this may take a few minutes)...")
+    for i in range(1, len(image_paths)):
+        curr_frame = read_frame(image_paths[i], frame0.shape)
+        flow = farneback(prev_frame, curr_frame)
+        flow_vector = flow[midpoint_y, midpoint_x]
+        perp_disp_um = np.dot(flow_vector, norm_vec) * PIXEL_TO_UM_RATIO
+        current_linear_disp = (linear_disp_data[-1] + perp_disp_um) if linear_disp_data else perp_disp_um
+
+        tracked_x += flow_vector[0]
+        tracked_y += flow_vector[1]
+        theta_deg = signed_angle_deg(tracked_x, tracked_y, rest_x, rest_y,
+                                     axis_orientation, current_linear_disp, bundle_length_um)
+
+        time_data.append(i / FPS)
+        linear_disp_data.append(current_linear_disp)
+        angular_disp_data.append(theta_deg)
+        prev_frame = curr_frame
+
+    save_csv(out_dir, "Glutamate_test_kinematics_output.csv", {
+        "Time (s)": time_data,
+        "Radial_Displacement_um": linear_disp_data,
+        "Angular_Displacement_deg": angular_disp_data,
+    })
+
+    fig, ax1 = plt.subplots(figsize=(10, 6))
+    ax1.set_xlabel("Time (s)")
+    ax1.set_ylabel("Radial Midpoint Displacement (um)", color="tab:blue")
+    ax1.plot(time_data, linear_disp_data, color="tab:blue", linewidth=2, label="Linear Displacement")
+    ax1.tick_params(axis="y", labelcolor="tab:blue")
+    ax1.grid(True, linestyle=":", alpha=0.6)
+    ax2 = ax1.twinx()
+    ax2.set_ylabel("Angular Displacement (Degrees)", color="tab:red")
+    ax2.plot(time_data, angular_disp_data, color="tab:red", linewidth=2, linestyle="--", label="Angular Bending")
+    ax2.axhline(0, color="gray", linewidth=1, alpha=0.7)
+    ax2.tick_params(axis="y", labelcolor="tab:red")
+    plt.title("Structural Kinematics: Glutamate Response Profile")
+    fig.tight_layout()
+
+    save_excel(out_dir, "Glutamate_test_kinematics_output.xlsx", [
+        ("Kinematics", {"Time (s)": time_data,
+                        "Radial_Displacement_um": linear_disp_data,
+                        "Angular_Displacement_deg": angular_disp_data}),
+    ])
+    save_fig(fig, out_dir, "Glutamate_kinematics.png")
+
+
+# ==========================================================================
+# MAIN MENU
+# ==========================================================================
+def main():
+    print("=" * 70)
+    print(" MYOBUNDLE CALCIUM & KINEMATICS ANALYSIS")
+    print("=" * 70)
+    print("Choose an analysis:")
+    print("  1) Spatiotemporal Calcium Wave + kymograph   (Glutamate)")
+    print("  2) Global Constriction & Axial Strain        (ACh)")
+    print("  3) Midpoint Radial/Angular Displacement      (Glutamate)")
+    print("  q) Quit")
+
+    actions = {
+        "1": run_wave_analysis,
+        "2": run_constriction_analysis,
+        "3": run_kinematics_analysis,
+    }
+    choice = input("\nEnter 1, 2, 3, or q: ").strip().lower()
+    if choice == "q":
+        print("Goodbye.")
+        sys.exit(0)
+    action = actions.get(choice)
+    if action:
+        action()
+    else:
+        print("Unrecognized choice. Please run again and enter 1, 2, 3, or q.")
+
+
+if __name__ == "__main__":
+    main()

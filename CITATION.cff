@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using these metadata."
+type: software
+title: "Myobundle calcium and kinematics analysis"
+abstract: >-
+  Python script that measures calcium-wave propagation, bending, transverse
+  constriction and axial strain of engineered skeletal-muscle bundles from
+  fluorescence time-lapse image sequences, using PCA-derived bundle axes and
+  dense optical flow.
+authors:
+  - family-names: Dave
+    given-names: Jay R.
+    affiliation: "Department of Neurosurgery, University of Pennsylvania"
+version: 2.1.0
+date-released: 2026-12-01
+license: MIT
+keywords:
+  - calcium imaging
+  - optical flow
+  - skeletal muscle
+  - tissue engineering
+  - kinematics
+  - myobundle
