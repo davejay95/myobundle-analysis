@@ -232,7 +232,6 @@ def _open_frame_folder(folder, ask_pattern):
     rec = Recording("frame folder", os.path.basename(folder), len(paths), read,
                     fps=FPS, pixel_size_um=PIXEL_TO_UM_RATIO,
                     default_output_dir=os.path.join(folder, "results"))
-    print(f"Successfully identified {_describe_frames(names)}.")
     return rec
 
 
@@ -241,7 +240,8 @@ def ask_frame_pattern(names):
     title = "Optional pattern to narrow the frames (e.g. *_ach_*.png); leave empty to keep all"
     if _HAS_TK:
         with _hidden_root():
-            val = simpledialog.askstring("Frame pattern", title, initialvalue="")
+            val = simpledialog.askstring(
+                "Frame pattern", f"Found {_describe_frames(names)}.\n\n{title}", initialvalue="")
         return val or ""
     return input(f"{title}: ").strip()
 
@@ -253,7 +253,7 @@ def get_output_dir(recording):
     if _HAS_TK:
         with _hidden_root():
             out = filedialog.askdirectory(
-                title="Select OUTPUT folder (Cancel = use a 'results' subfolder)")
+                title="Select OUTPUT folder (Cancel = use the default output folder)")
     out_dir = out or recording.default_output_dir
     os.makedirs(out_dir, exist_ok=True)
     print(f"Output folder: {out_dir}")
