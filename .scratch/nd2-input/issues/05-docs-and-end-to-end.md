@@ -10,13 +10,14 @@
 
 **Status:** ready-for-human
 
-- [ ] The README "Input data", "Quick start", "Settings" and "Outputs" sections cover frame folders (with no fixed patterns), video files and ND2 files, the frame-rate confirmation for video, ND2 calibration and bit-depth scaling, and the metadata JSON, CSV and Excel sheets.
-- [ ] The README installation section mentions `nd2` and the development requirements for tests.
-- [ ] The CHANGELOG has an entry for this feature.
-- [ ] `GLOSSARY.md` matches the final behaviour.
-- [ ] Analyses 1, 2 and 3 each complete on a sample ND2 file. Their CSV, Excel, PNG and metadata outputs exist, and the figures look plausible: the bundle is found and the traces are not flat zero.
-- [ ] One frame-folder run produces the same outputs as before this feature.
-- [ ] The full test suite passes.
+- [x] The README "Input data", "Quick start", "Settings" and "Outputs" sections cover frame folders (with no fixed patterns), video files and ND2 files, the frame-rate confirmation for video, ND2 calibration and bit-depth scaling, and the metadata JSON, CSV and Excel sheets.
+- [x] The README installation section mentions `nd2` and the development requirements for tests.
+- [x] The CHANGELOG has an entry for this feature.
+- [x] `GLOSSARY.md` matches the final behaviour.
+- [x] Analyses 1, 2 and 3 each complete on a sample ND2 file. Their CSV, Excel, PNG and metadata outputs exist.
+- [ ] The figures look plausible: the bundle is found and the traces are not flat zero. (Visual check for the maintainer; see the verification report.)
+- [x] One frame-folder run produces the same outputs as before this feature.
+- [x] The full test suite passes.
 
 ## Comments
 
@@ -33,3 +34,47 @@ An agent may draft the README, CHANGELOG and glossary changes. The maintainer do
 
 **Out of scope:**
 - Merging `feature/nd2-input` into `main` or pushing it. That waits for the maintainer.
+
+## Verification report
+
+> *Written by AI (Claude) on drafting the docs and running the automated checks. The visual check of the figures and the tkinter dialogs is still open for the maintainer.*
+
+**Docs:** `README.md` (intro, Analyses table without the old pattern column, Installation with `nd2`, OpenCV 4.5.3, `requirements-dev.txt`, how to run the tests and `MYOBUNDLE_ND2_DIR`; Quick start with the "frame folder or single file?" step; Input data split into frame folder, video file, ND2 file and all-forms rules; Settings with the per-source use of `FPS` and `PIXEL_TO_UM_RATIO`; Time step of the Method; Outputs with the default output folder per input form and an "ND2 metadata" subsection; two new limitations: even time axis vs real timestamps, and ND2 scaling keeps saturation; Repository contents). `CHANGELOG.md` has an "Unreleased" entry. `GLOSSARY.md`: the ND2 entry said "only time varies", but a multi-channel file is allowed (one channel per run), so it now says one stage position, one Z plane, one channel analysed per run.
+
+**Test suite:** `python -m pytest -q` with Python 3.14.7, OpenCV 5.1.0, nd2 0.12.1: 59 passed, 0 skipped (the real-file ND2 tests ran), 14 s.
+
+**Frame-folder equivalence:** the ticket 01 helper, adapted to answer the new input-type prompt with "folder", ran all three analyses on the same 30-frame synthetic frame folder with `main`'s script and this branch's script. All three CSVs are byte-identical, all workbook sheets are equal, all three PNGs are produced, and both runs wrote the same file list (no ND2 files or sheets on the branch).
+
+**End-to-end ND2 runs.** Each ran through `main()`'s menu with only the prompts patched (input type = file, file picker, axis, output folder), Agg backend and `plt.show` patched out. The three ran in parallel. No `WARNING` was printed in any run: no fallback for pixel size or frame rate, and no "bundle runs horizontally" warning in Analysis 1. Every run printed 2.4859 µm/px, 15.00 fps (66.66 ms, from the time-loop period statistics), 12-bit, camera Nikon A1plus, NA 0.45 (Plan Apo λ 10x).
+
+The glut bundle's frame-0 long axis is about 43° from vertical (slightly more vertical than horizontal), so Analysis 1 used the vertical axis. Analysis 3 used the default horizontal axis, as in the ticket 03/04 smoke runs. The ACh bundle is horizontal (about 87° from vertical), so Analysis 2 used the default horizontal axis.
+
+| Run | File | Axis | Runtime | Rows | Values |
+|---|---|---|---|---|---|
+| 1 wave | glut_2_002 (4419 frames) | v | 258 s | 4418 | Length 1618.07 µm. Radial −55.1…+125.4 µm, angle −8.81…0.00°. Zones 1–4 smoothed 11.9–236.4. Zone 5 0–226.8, 0 for the last 958 rows (see below). No NaN. |
+| 2 constriction | ach_003 (4684 frames) | h | 259 s | 4683 | Thickness 618.99 µm, length 1372.45 µm. Constriction −4.6…+78.4 µm, axial strain −4.10…+2.84 %, angle −5.90…+0.51°. No NaN, no zeros. |
+| 3 kinematics | glut_2_002 (4419 frames) | h | 244 s | 4418 | Length 1618.07 µm. Radial −125.4…+55.1 µm, angle −8.81…+0.35°. No NaN, no zeros. Same as the ticket 03 smoke run. |
+
+Every run also wrote the JSON (3.6 MB glut, 3.8 MB ACh; loads with a standard reader, no U+FFFD, contains `µ`, one frame row per frame) and the per-frame CSV (UTF-8 with BOM, 24 columns, one row per frame: `Time [s]`, index, high voltage, software gain, laser power, PFS offset/status, X/Y/Z coord `[µm]`, Ti ZDrive, piezo Z). The real frame intervals are 66.7 ms mean, about 96 ms at most. Workbook sheets:
+- 1: `All_Data`, `A_Kinematics`, `B_Zones_1_3_5`, `C_Waterfall`, `D_Kymograph`, `Metadata` (894 × 2), `Frame_Metadata` (4419 × 24)
+- 2: `All_Data`, `1_Constriction`, `2_Axial_Strain`, `3_Angular_Bending`, `Metadata` (894 × 2), `Frame_Metadata` (4684 × 24)
+- 3: `Kinematics`, `Metadata` (894 × 2), `Frame_Metadata` (4419 × 24)
+
+Analyses 1 and 3 give the same angle trace. Their radial traces are mirror images, as expected from the different reference axes (vertical: right = +; horizontal: up = +).
+
+**Things to look at (possibly acquisition or method, not this feature):**
+- **Zone 5 goes empty in Analysis 1.** From t = 230.7 s to the end (294.5 s, 958 rows in a row) Zone 5 has no foreground pixels, so its value is 0. Zone 4 falls to about 12 by the end. Means per sixth of the recording: Zone 5 192 → 219 → 160 → 110 → 54 → 0; Zone 1 191 → 124. The far end of the bundle either dims below each frame's own Otsu threshold (photobleaching, or the response) or moves out of the frame-0 zone map. Check the kymograph (panel D) and the last frames.
+- **Radial displacement drift in Analyses 1/3:** it rises to about 125 µm (≈ 50 px) in the middle third and comes back to about −6 µm (Analysis 1 sign) by the end. This is the same trace as in ticket 03. Check whether this is real bending or accumulated flow drift at the fixed centroid pixel (README Limitations).
+- **Constriction offset in Analysis 2:** the constriction steps from about 0 to about 50 µm in the first third and stays at 51–54 µm for the rest of the recording, while the axial strain drifts from +1.8 % to −3.2 %. A persistent offset like this matches the documented node-slip limitation for single edge pixels. Worth overlaying the nodes on a few frames.
+- Frame 0 of the samples reaches 4095 (saturation), so some pixels are 255 after scaling (noted in the spec).
+
+**Output paths to open** (all under `<local scratch folder>\t05\`):
+- `a1_wave_glut\Glutamate_Wave_4panel.png`: is the bundle found (length 1618 µm), are panels B/C/D sensible, and where does Zone 5 drop to 0?
+- `a1_wave_glut\Glutamate_Wave_Master_Output.xlsx` (and `.csv`)
+- `a2_constriction_ach\ACh_constriction_3panel.png`: the constriction step to about 50 µm, and the angle panel clipped at ±10°.
+- `a2_constriction_ach\ACh_kinematics_output.xlsx` (and `.csv`)
+- `a3_kinematics_glut\Glutamate_kinematics.png`, `a3_kinematics_glut\Glutamate_test_kinematics_output.xlsx` (and `.csv`)
+- In each folder: `<file stem>_nd2_metadata.json` and `<file stem>_nd2_frame_metadata.csv`. Open the CSV in Excel to confirm `µm` shows correctly.
+- Terminal logs: `a1.log`, `a2.log`, `a3.log`. Scripts: `run_e2e.py`, `check_outputs.py`, `probe_axis.py`. Equivalence: `equiv\equiv.log`, outputs in `equiv\work\out_main` and `equiv\work\out_branch`.
+
+**Still for the maintainer:** the visual check above; one interactive run with tkinter, to see the "frame folder or single file?" dialog, the filtered file dialog, and (for a video) the frame-rate prompt; and a read-through of the README.
