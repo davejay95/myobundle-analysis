@@ -33,12 +33,20 @@ ND2 FILES  (needs:  pip install nd2)
   file; if either is missing, the constant below is used and a warning printed.
   A file with several channels asks which channel to analyse. Files with more
   than one stage position or Z plane are not supported.
+  A metadata summary is printed, and all of the file's metadata is saved to
+  the output folder: <file name>_nd2_metadata.json, a per-frame table in
+  <file name>_nd2_frame_metadata.csv, and Metadata / Frame_Metadata sheets in
+  each Excel workbook.
 
 See README.md for the method, sign conventions and outputs.
 ================================================================================
 """
 
 import dataclasses
+import datetime
+import enum
+import json
+import math
 import os
 import fnmatch
 import re
@@ -423,8 +431,13 @@ def _tiff_pages(path):
     return n_frames, read, None
 
 
-ND2_INSTALL_MESSAGE = ("Reading ND2 files needs the 'nd2' package, which is not installed.\n"
-                       "Install it with:  pip install nd2")
+ND2_INSTALL_MESSAGE = ("Reading ND2 files needs the 'nd2' package, which is not installed. "
+                       "Install it with:  pip install nd2  (then run the script again). "
+                       "Frame folders and video files work without it.")
+
+
+class Nd2NotInstalledError(ImportError):
+    """An ND2 file was picked but the `nd2` package is not installed."""
 
 
 def _open_nd2_file(path, ask_channel):
@@ -524,7 +537,7 @@ def _open_nd2_source(path):
     try:
         import nd2
     except ImportError:
-        raise ImportError(ND2_INSTALL_MESSAGE) from None
+        raise Nd2NotInstalledError(ND2_INSTALL_MESSAGE) from None
     try:
         return _Nd2Source(nd2.ND2File(path))
     except Exception as exc:
@@ -621,7 +634,9 @@ class _Nd2Source:
         """Per-frame events table: one dict per frame (time, laser, detector, stage...)."""
         try:
             return list(self._f.events())
-        except Exception:
+        except Exception as exc:               # the run continues without the table
+            print(f"WARNING: could not read the per-frame metadata ({exc}); "
+                  "the per-frame table will be empty.")
             return []
 
     def close(self):
@@ -683,6 +698,208 @@ def get_output_dir(recording):
 
 
 # ==========================================================================
+# ND2 METADATA OUTPUTS
+# ==========================================================================
+def _repair_key(key):
+    """Repair a µ that was mis-decoded in a metadata key ('X Coord [\\ufffdm]'
+    or 'X Coord [Âµm]' -> 'X Coord [µm]')."""
+    return str(key).replace("Âµ", "µ").replace("�", "µ")
+
+
+def _jsonable(obj):
+    """Convert ND2 metadata to plain JSON values: dicts (keys repaired), lists,
+    str, int, float, bool and None. NumPy scalars/arrays, dataclasses, named
+    tuples, enums, dates and bytes are converted; non-finite floats become None;
+    anything else becomes its string."""
+    if isinstance(obj, dict):
+        return {_repair_key(k): _jsonable(v) for k, v in obj.items()}
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return _jsonable({f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)})
+    if isinstance(obj, tuple) and hasattr(obj, "_asdict"):
+        return _jsonable(obj._asdict())
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return [_jsonable(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return _jsonable(obj.tolist())
+    if isinstance(obj, np.generic):
+        return _jsonable(obj.item())
+    if isinstance(obj, enum.Enum):
+        return _jsonable(obj.value)
+    if isinstance(obj, (datetime.date, datetime.time)):
+        return obj.isoformat()
+    if isinstance(obj, bytes):
+        return obj.decode("utf-8", errors="replace")
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if obj is None or isinstance(obj, (str, bool, int)):
+        return obj
+    return str(obj)
+
+
+def _nd2_stem(recording):
+    return os.path.splitext(recording.display_name)[0]
+
+
+def _nd2_frame_table(recording):
+    """The per-frame table as plain rows (one dict per frame, keys repaired)."""
+    return _jsonable(list(recording.metadata.get("frame_metadata") or []))
+
+
+def _nd2_file_record(recording):
+    """File-level metadata: what the run used, then every part read from the file."""
+    meta = recording.metadata
+    file_meta = meta.get("file") or {}
+    return {"file_name": recording.display_name,
+            "channel": meta.get("channel"),
+            "significant_bits": meta.get("significant_bits"),
+            "pixel_size_um_used": recording.pixel_size_um,
+            "fps_used": recording.fps,
+            **(file_meta if isinstance(file_meta, dict) else {"file": file_meta})}
+
+
+EXCEL_CELL_LIMIT = 32767                    # characters Excel allows in one cell
+_ILLEGAL_EXCEL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _flatten(obj, prefix=""):
+    """Yield (key path, value) pairs for every leaf of nested dicts/lists;
+    path parts are joined with ' / ' and list items are numbered from 0."""
+    if isinstance(obj, (dict, list)) and obj:
+        items = obj.items() if isinstance(obj, dict) else enumerate(obj)
+        for k, v in items:
+            yield from _flatten(v, f"{prefix} / {k}" if prefix else str(k))
+    else:
+        yield prefix, ({} if obj == {} else [] if obj == [] else obj)
+
+
+def _excel_value(value):
+    """A value Excel can hold in one cell: numbers/bools/None as they are,
+    everything else as text, truncated with a note past the cell limit."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    text = _ILLEGAL_EXCEL_CHARS.sub("", text)
+    if len(text) > EXCEL_CELL_LIMIT:
+        note = f" ... [truncated: {len(text)} characters in full; see the JSON file]"
+        text = text[:EXCEL_CELL_LIMIT - len(note)] + note
+    return text
+
+
+def metadata_sheets(recording):
+    """Extra workbook sheets for an ND2 recording: `Metadata` (Key -> Value, the
+    file-level metadata flattened) and `Frame_Metadata` (the per-frame table).
+    Empty for every other recording, so their workbooks are unchanged."""
+    if recording.source_type != SOURCE_ND2_FILE:
+        return []
+    pairs = list(_flatten(_jsonable(_nd2_file_record(recording))))
+    rows = _nd2_frame_table(recording)
+    frame_table = {}
+    for row in rows:                         # columns in first-seen order
+        for k in row:
+            frame_table.setdefault(k, None)
+    frame_table = {k: [_excel_value(r.get(k)) for r in rows] for k in frame_table}
+    return [("Metadata", {"Key": [k for k, _ in pairs],
+                          "Value": [_excel_value(v) for _, v in pairs]}),
+            ("Frame_Metadata", frame_table)]
+
+
+def _dig(obj, *path):
+    """obj[path[0]][path[1]]..., or None when any step is missing."""
+    for step in path:
+        try:
+            obj = obj[step]
+        except (KeyError, IndexError, TypeError):
+            return None
+    return obj
+
+
+def _text_field(text, label):
+    """The value after 'label:' on a line of an ND2 text block, or None."""
+    match = re.search(rf"^\s*{re.escape(label)}:[ \t]*(\S[^\r\n]*)", text or "", re.MULTILINE)
+    return match.group(1).strip() if match else None
+
+
+def nd2_summary(recording):
+    """The terminal summary of an ND2 recording as (label, text) pairs; an item
+    the file does not hold reads 'unknown'."""
+    meta = recording.metadata
+    file_meta = _jsonable(meta.get("file") or {})
+    file_meta = file_meta if isinstance(file_meta, dict) else {}
+    text_info = file_meta.get("text_info") if isinstance(file_meta.get("text_info"), dict) else {}
+    description = text_info.get("description") if isinstance(text_info.get("description"), str) else ""
+    microscope = _dig(file_meta, "channels", 0, "microscope") or {}
+
+    sizes = file_meta.get("sizes")
+    dims = f"{recording.n_frames} frames of {recording.shape[1]} x {recording.shape[0]} px"
+    if isinstance(sizes, dict) and sizes:
+        dims += " (" + ", ".join(f"{k}={v}" for k, v in sizes.items()) + ")"
+
+    bits = meta.get("significant_bits")
+    in_memory = _dig(file_meta, "attributes", "bitsPerComponentInMemory")
+    bit_depth = f"{bits}-bit" if bits else None
+    if bit_depth and in_memory and in_memory != bits:
+        bit_depth += f" (stored in {in_memory}-bit)"
+
+    capturing = text_info.get("capturing")
+    camera = _text_field(description, "Camera Name") or (
+        capturing.strip().splitlines()[0].strip() if isinstance(capturing, str) and capturing.strip() else None)
+
+    na = _dig(microscope, "objectiveNumericalAperture") or _text_field(description, "Numerical Aperture")
+    objective = _dig(microscope, "objectiveName") or text_info.get("optics")
+    na_text = f"{na:g}" if isinstance(na, (int, float)) else na
+    if na_text and objective:
+        na_text += f" ({objective})"
+
+    items = [("Dimensions", dims),
+             ("Channel", meta.get("channel")),
+             ("Pixel size", f"{recording.pixel_size_um:.4f} um/px"),
+             ("Frame rate", f"{recording.fps:.2f} fps"),
+             ("Bit depth", bit_depth),
+             ("Camera", camera),
+             ("Objective NA", na_text),
+             ("Capture date", text_info.get("date"))]
+    return [(label, str(value) if value not in (None, "") else "unknown") for label, value in items]
+
+
+def _print_console(text):
+    """Print text, replacing characters the console cannot show (such as the
+    'λ' in 'Plan Apo λ 10x' on a Windows cp1252 console) instead of failing."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(encoding, errors="replace").decode(encoding))
+
+
+def print_nd2_summary(recording):
+    """Print the ND2 metadata summary (nothing for other recordings)."""
+    if recording.source_type != SOURCE_ND2_FILE:
+        return
+    lines = ["ND2 metadata summary:"]
+    lines += [f"  {label + ':':<13} {value}" for label, value in nd2_summary(recording)]
+    _print_console("\n".join(lines))
+
+
+def write_nd2_metadata(recording, out_dir):
+    """Write `<file stem>_nd2_metadata.json` (UTF-8: all file-level metadata and
+    the per-frame table) and `<file stem>_nd2_frame_metadata.csv` (one row per
+    frame) to out_dir. Does nothing for recordings that are not ND2 files.
+
+    Returns the paths written."""
+    if recording.source_type != SOURCE_ND2_FILE:
+        return []
+    data = {**_nd2_file_record(recording),
+            "frame_metadata": list(recording.metadata.get("frame_metadata") or [])}
+    json_path = os.path.join(out_dir, f"{_nd2_stem(recording)}_nd2_metadata.json")
+    with open(json_path, "w", encoding="utf-8") as fh:
+        json.dump(_jsonable(data), fh, ensure_ascii=False, indent=1)
+    print(f"ND2 metadata saved to: {json_path}")
+
+    # utf-8-sig: still UTF-8, but the BOM makes Excel show µ correctly.
+    csv_path = os.path.join(out_dir, f"{_nd2_stem(recording)}_nd2_frame_metadata.csv")
+    pd.DataFrame(_nd2_frame_table(recording)).to_csv(csv_path, index=False, encoding="utf-8-sig")
+    print(f"ND2 per-frame metadata saved to: {csv_path}")
+    return [json_path, csv_path]
+
+
+# ==========================================================================
 # SHARED ANALYSIS HELPERS
 # ==========================================================================
 def setup_analysis(title):
@@ -700,6 +917,7 @@ def setup_analysis(title):
         print(f"Recording: {recording.display_name} ({recording.source_type}), "
               f"{recording.n_frames} frames, {recording.fps:g} fps, "
               f"{recording.pixel_size_um:g} um/px.")
+        print_nd2_summary(recording)
         axis_orientation = ask_axis_orientation()
         out_dir = get_output_dir(recording)
         frame0 = recording.frame(0)
@@ -707,10 +925,12 @@ def setup_analysis(title):
 
 
 def _run_analysis(title, analyse):
-    """Set up a run, call analyse(recording, axis_orientation, out_dir, frame0),
-    and close the recording when it ends, even on error."""
+    """Set up a run, save an ND2 file's metadata, call
+    analyse(recording, axis_orientation, out_dir, frame0), and close the
+    recording when it ends, even on error."""
     recording, axis_orientation, out_dir, frame0 = setup_analysis(title)
     with recording:
+        write_nd2_metadata(recording, out_dir)
         analyse(recording, axis_orientation, out_dir, frame0)
 
 
@@ -944,7 +1164,7 @@ def _wave_analysis(recording, axis_orientation, out_dir, frame0):
                             for idx, z in enumerate(zones_to_plot)}}),
         ("D_Kymograph", {"Time (s)": time_data,
                          **{f"Zone_{z+1}_Smoothed": smoothed_zones[z] for z in range(NUM_ZONES)}}),
-    ])
+    ] + metadata_sheets(recording))
     save_fig(fig, out_dir, "Glutamate_Wave_4panel.png")
 
 
@@ -1040,7 +1260,7 @@ def _constriction_analysis(recording, axis_orientation, out_dir, frame0):
         ("1_Constriction", {"Time (s)": time_data, "Transverse_Constriction_um": constriction_data}),
         ("2_Axial_Strain", {"Time (s)": time_data, "Axial_Strain_Pct": strain_data}),
         ("3_Angular_Bending", {"Time (s)": time_data, "Angular_Bending_deg": angular_disp_data}),
-    ])
+    ] + metadata_sheets(recording))
     save_fig(fig, out_dir, "ACh_constriction_3panel.png")
 
 
@@ -1112,7 +1332,7 @@ def _kinematics_analysis(recording, axis_orientation, out_dir, frame0):
         ("Kinematics", {"Time (s)": time_data,
                         "Radial_Displacement_um": linear_disp_data,
                         "Angular_Displacement_deg": angular_disp_data}),
-    ])
+    ] + metadata_sheets(recording))
     save_fig(fig, out_dir, "Glutamate_kinematics.png")
 
 
@@ -1140,7 +1360,10 @@ def main():
         sys.exit(0)
     action = actions.get(choice)
     if action:
-        action()
+        try:
+            action()
+        except Nd2NotInstalledError as exc:
+            print(f"\n{exc}")
     else:
         print("Unrecognized choice. Please run again and enter 1, 2, 3, or q.")
 

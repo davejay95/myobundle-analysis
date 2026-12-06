@@ -8,15 +8,15 @@
 
 **Category:** enhancement
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] The terminal summary shows dimensions, channel, pixel size, frame rate, bit depth, camera, objective NA and capture date.
-- [ ] `<file stem>_nd2_metadata.json` (UTF-8) holds the attributes, experiment loops, channels, voxel size, text info, full metadata tree and per-frame table, and it loads back with a standard JSON reader.
-- [ ] `<file stem>_nd2_frame_metadata.csv` has one row per frame, with the timestamp, laser power, detector voltage, stage X/Y/Z and focus status columns found in the file.
-- [ ] Each analysis's Excel workbook has a `Metadata` sheet (key → value) and a `Frame_Metadata` sheet (the per-frame table), next to its existing sheets.
-- [ ] Metadata keys show `µm`, not a replacement character.
-- [ ] Frame-folder and video runs produce none of these files and none of these sheets, and their workbooks are unchanged.
-- [ ] Tests on a sample ND2 file check that the JSON and CSV are written, load back, have the right number of frame rows and contain readable `µ`.
+- [x] The terminal summary shows dimensions, channel, pixel size, frame rate, bit depth, camera, objective NA and capture date.
+- [x] `<file stem>_nd2_metadata.json` (UTF-8) holds the attributes, experiment loops, channels, voxel size, text info, full metadata tree and per-frame table, and it loads back with a standard JSON reader.
+- [x] `<file stem>_nd2_frame_metadata.csv` has one row per frame, with the timestamp, laser power, detector voltage, stage X/Y/Z and focus status columns found in the file.
+- [x] Each analysis's Excel workbook has a `Metadata` sheet (key → value) and a `Frame_Metadata` sheet (the per-frame table), next to its existing sheets.
+- [x] Metadata keys show `µm`, not a replacement character.
+- [x] Frame-folder and video runs produce none of these files and none of these sheets, and their workbooks are unchanged.
+- [x] Tests on a sample ND2 file check that the JSON and CSV are written, load back, have the right number of frame rows and contain readable `µ`.
 
 ## Comments
 
@@ -49,3 +49,26 @@ Frame-folder and video runs are unchanged.
 **Out of scope:**
 - Metadata output for video files or frame folders.
 - Using metadata to change any analysis result.
+
+## Implementation note
+
+> *Written by AI (Claude) on implementing the ticket.*
+
+**What changed** (`myobundle_analysis.py`, new section "ND2 METADATA OUTPUTS"):
+- `print_nd2_summary(recording)` / `nd2_summary(recording)`: dimensions, channel, pixel size, frame rate, bit depth (with the in-memory depth), camera, objective NA (with the objective name) and capture date. Camera comes from `Camera Name:` in `text_info['description']`, else the first line of `text_info['capturing']`. NA comes from the first channel's `microscope.objectiveNumericalAperture`, else `Numerical Aperture:` in the description. The date is `text_info['date']`. Missing items read `unknown`. Printing replaces characters the console cannot show: on the Windows cp1252 console, the `λ` in "Plan Apo λ 10x" would otherwise raise `UnicodeEncodeError`. Called from `setup_analysis` and does nothing for other inputs.
+- `write_nd2_metadata(recording, out_dir)` writes `<stem>_nd2_metadata.json` (UTF-8, `ensure_ascii=False`, indent 1). It holds the run's file name, channel, bit depth and the pixel size and fps used, then every part of `Recording.metadata["file"]`, then `frame_metadata`. It also writes `<stem>_nd2_frame_metadata.csv`. Both are called from `_run_analysis` right after setup. Both return `[]` for frame folders and videos.
+- `_jsonable` converts to plain JSON: dataclasses, named tuples (for example nd2's `Color` becomes `{r, g, b}`), NumPy scalars and arrays, enums, dates and bytes. Non-finite floats become `null`, and anything else becomes its string. Dict keys are repaired: the replacement character U+FFFD and the mojibake `Âµ` both become `µ`.
+- `metadata_sheets(recording)` returns `[("Metadata", Key/Value), ("Frame_Metadata", table)]` for ND2, and `[]` otherwise. The three analyses append it to their `save_excel` sheet list. Metadata keys are flattened paths joined with ` / ` (for example `channels / 0 / microscope / objectiveNumericalAperture`). Numbers stay numbers. Other values become text, with Excel-illegal control characters removed. Text over 32,767 characters is cut, ending with `... [truncated: N characters in full; see the JSON file]`.
+
+**Carry-overs from the ticket 03 review:**
+1. A missing `nd2` now raises `Nd2NotInstalledError` (a subclass of `ImportError`). `main()` catches it and prints a one-paragraph install message without a traceback.
+2. `_Nd2Source.frame_metadata` prints a `WARNING` naming the error when the events table cannot be read.
+
+**Tests:** 59 pass (16 new in `tests/test_nd2.py`). Stand-in tests cover: JSON content and conversions with µ repair; CSV rows and columns; workbook sheet order; truncation; frame folders and videos producing nothing; the summary, including `unknown` values and a cp1252 console; each of the 3 analyses run through its menu entry on a stand-in ND2 (summary, JSON, CSV, both sheets after the existing ones) and on a frame folder (no files, sheet list unchanged); the missing-`nd2` message through `main()`; and the frame-metadata warning. The real-file test runs per sample: the JSON loads with no U+FFFD, frame rows equal frame count, the CSV has the time, laser power, high-voltage, X/Y/Z and PFS columns with `µm`, and no Metadata cell exceeds the limit.
+
+**Smoke check (glut_2_002, 4419 frames):** the JSON is 3.6 MB, the CSV 0.5 MB (4419 × 24), and the Metadata sheet has 894 rows (longest value 1,370 characters). The bytes on disk are `C2 B5` (µ), with no U+FFFD. Analysis 3 run through the menu path took 199 s. It produced a workbook with the sheets `Kinematics`, `Metadata` and `Frame_Metadata`, and kinematics identical in shape to ticket 03 (1618.07 µm bundle, 4418 rows).
+
+**Notes / open:**
+- With nd2 0.12.1 the sample files' keys already decode as `µm`. The `[?m]` seen earlier was most likely the cp1252 console showing the UTF-8 byte. The repair is kept for files or versions that do garble it.
+- The CSV is written as `utf-8-sig` (UTF-8 with a BOM) so that Excel shows `µ`. Readers that do not strip a BOM should open it with `encoding="utf-8-sig"`.
+- The Metadata sheet flattens `unstructured_metadata` too (most of its 894 rows). The full tree is in the JSON.

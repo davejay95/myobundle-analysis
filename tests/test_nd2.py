@@ -1,8 +1,11 @@
+import io
+import json
 import os
 import subprocess
 import sys
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import myobundle_analysis as ma
@@ -235,3 +238,286 @@ def test_a_file_that_is_not_nd2_is_a_clear_error(tmp_path):
 
     with pytest.raises(ValueError, match="as an ND2 file"):
         open_recording(str(path), ask_channel=never_asked)
+
+
+# --------------------------------------------------------------------------
+# Metadata outputs (ticket 04)
+# --------------------------------------------------------------------------
+class RichFakeNd2(FakeNd2):
+    """Stand-in whose metadata looks like the sample files' (NumPy values,
+    nested parts, a named tuple, and the garbled µ some files show)."""
+
+    def file_metadata(self):
+        return {
+            "sizes": dict(self.sizes),
+            "attributes": {"bitsPerComponentSignificant": self.significant_bits,
+                           "bitsPerComponentInMemory": 16},
+            "experiment": [{"type": "TimeLoop", "count": self.sizes["T"],
+                            "parameters": {"periodDiff": {"avg": np.float64(50.0)}}}],
+            "channels": [{"channel": {"name": "Al488", "color": Colour(0, 255, 0)},
+                          "microscope": {"objectiveNumericalAperture": 0.45,
+                                         "objectiveName": "Plan Apo λ 10x"},
+                          "volume": {"axesCalibrated": (True, True, False)}}],
+            "voxel_size": {"x": 2.5, "y": 2.5, "z": 1.0},
+            "text_info": {"description": "Metadata:\r\nCamera Name: Nikon A1plus\r\n"
+                                         "Numerical Aperture: 0.45\r\n",
+                          "date": "5/15/2026  4:03:47 PM"},
+            "metadata": {"contents": {"frameCount": self.sizes["T"]}},
+            "unstructured_metadata": {"Pinhole [�m]": np.array([44.7, 1.0])},
+        }
+
+    def frame_metadata(self):
+        return [{"Time [s]": 0.112 + 0.05 * t, "Index": t,
+                 "Laser Power; 2.channel [%]": np.float64(20.0),
+                 "High Voltage; 2.channel": np.int32(30),
+                 "X Coord [�m]": np.float64(-2152.2),
+                 "PFS Status": np.int32(3)} for t in range(self.sizes["T"])]
+
+
+Colour = __import__("collections").namedtuple("Colour", "r g b")
+
+
+def test_metadata_json_holds_file_metadata_and_frame_table_with_readable_mu(nd2_file, tmp_path):
+    rec = nd2_file(RichFakeNd2(), ask_channel=never_asked)
+    out = tmp_path / "out"
+    out.mkdir()
+
+    ma.write_nd2_metadata(rec, str(out))
+
+    with open(out / "scan_nd2_metadata.json", encoding="utf-8") as fh:
+        data = json.load(fh)
+    for part in ("attributes", "experiment", "channels", "voxel_size", "text_info",
+                 "metadata", "unstructured_metadata"):
+        assert part in data
+    assert data["experiment"][0]["parameters"]["periodDiff"]["avg"] == 50.0
+    assert data["channels"][0]["channel"]["color"] == {"r": 0, "g": 255, "b": 0}
+    assert data["channels"][0]["microscope"]["objectiveName"] == "Plan Apo λ 10x"
+    assert data["unstructured_metadata"] == {"Pinhole [µm]": [44.7, 1.0]}
+    assert len(data["frame_metadata"]) == 3
+    assert data["frame_metadata"][1]["X Coord [µm]"] == -2152.2
+    assert data["frame_metadata"][1]["High Voltage; 2.channel"] == 30
+    assert "�" not in (out / "scan_nd2_metadata.json").read_text(encoding="utf-8")
+
+
+def test_frame_metadata_csv_has_one_row_per_frame_with_readable_mu(nd2_file, tmp_path):
+    rec = nd2_file(RichFakeNd2(), ask_channel=never_asked)
+
+    ma.write_nd2_metadata(rec, str(tmp_path))
+
+    table = pd.read_csv(tmp_path / "scan_nd2_frame_metadata.csv", encoding="utf-8-sig")
+    assert len(table) == 3
+    assert list(table.columns) == ["Time [s]", "Index", "Laser Power; 2.channel [%]",
+                                   "High Voltage; 2.channel", "X Coord [µm]", "PFS Status"]
+    assert table["Time [s]"].tolist() == pytest.approx([0.112, 0.162, 0.212])
+    assert table["X Coord [µm]"].tolist() == [-2152.2] * 3
+
+
+def test_nd2_workbook_gains_metadata_and_frame_metadata_sheets(nd2_file, tmp_path):
+    rec = nd2_file(RichFakeNd2(), ask_channel=never_asked)
+
+    ma.save_excel(str(tmp_path), "results.xlsx",
+                  [("Kinematics", {"Time (s)": [0.1, 0.2]})] + ma.metadata_sheets(rec))
+
+    book = pd.read_excel(tmp_path / "results.xlsx", sheet_name=None)
+    assert list(book) == ["Kinematics", "Metadata", "Frame_Metadata"]
+    meta = dict(zip(book["Metadata"]["Key"], book["Metadata"]["Value"]))
+    assert meta["text_info / date"] == "5/15/2026  4:03:47 PM"
+    assert meta["channels / 0 / microscope / objectiveNumericalAperture"] == 0.45
+    assert meta["unstructured_metadata / Pinhole [µm] / 1"] == 1.0
+    frames = book["Frame_Metadata"]
+    assert len(frames) == 3 and "X Coord [µm]" in frames.columns
+
+
+def test_metadata_values_longer_than_an_excel_cell_are_truncated_with_a_note(nd2_file):
+    class LongText(RichFakeNd2):
+        def file_metadata(self):
+            return {"text_info": {"description": "x" * 40000}}
+
+    rec = nd2_file(LongText(), ask_channel=never_asked)
+
+    (_, meta), _ = ma.metadata_sheets(rec)
+    value = meta["Value"][meta["Key"].index("text_info / description")]
+    assert len(value) <= 32767
+    assert value.startswith("xxx") and value.endswith("[truncated: 40000 characters in full; see the JSON file]")
+
+
+def test_frame_folders_and_videos_get_no_metadata_files_or_sheets(tmp_path, write_frames, write_video):
+    folder = write_frames(tmp_path / "rec", {"a_1.png": 1, "a_2.png": 2})
+    video = write_video(tmp_path / "movie.avi", [(0, 0, 0), (99, 99, 99)])
+    out = tmp_path / "out"
+    out.mkdir()
+
+    for rec in (open_recording(folder, ask_pattern=lambda names: ""),
+                open_recording(video, ask_fps=lambda fps: fps)):
+        with rec:
+            assert ma.metadata_sheets(rec) == []
+            assert ma.write_nd2_metadata(rec, str(out)) == []
+    assert list(out.iterdir()) == []
+
+
+def test_terminal_summary_shows_the_acquisition_at_a_glance(nd2_file, capsys):
+    rec = nd2_file(RichFakeNd2(pixel_size_um=2.4859, mean_period_ms=66.66), ask_channel=never_asked)
+    capsys.readouterr()
+
+    ma.print_nd2_summary(rec)
+
+    out = capsys.readouterr().out
+    for line in ("Dimensions:   3 frames of 5 x 4 px (T=3, Y=4, X=5)",
+                 "Channel:      Al488",
+                 "Pixel size:   2.4859 um/px",
+                 "Frame rate:   15.00 fps",
+                 "Bit depth:    12-bit (stored in 16-bit)",
+                 "Camera:       Nikon A1plus",
+                 "Objective NA: 0.45 (Plan Apo λ 10x)",
+                 "Capture date: 5/15/2026  4:03:47 PM"):
+        assert line in out
+
+
+def test_terminal_summary_shows_unknown_for_missing_items(nd2_file, capsys):
+    rec = nd2_file(FakeNd2(), ask_channel=never_asked)        # almost no file metadata
+    capsys.readouterr()
+
+    ma.print_nd2_summary(rec)
+
+    out = capsys.readouterr().out
+    for label in ("Camera:", "Objective NA:", "Capture date:"):
+        assert f"{label} ".ljust(14) + "unknown" in out
+    assert "Bit depth:    12-bit\n" in out
+
+
+def test_terminal_summary_survives_a_console_that_cannot_show_greek_letters(nd2_file, monkeypatch):
+    rec = nd2_file(RichFakeNd2(), ask_channel=never_asked)
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+
+    ma.print_nd2_summary(rec)
+
+    sys.stdout.flush()
+    assert b"Objective NA: 0.45 (Plan Apo ? 10x)" in raw.getvalue()
+
+
+class BundleNd2(RichFakeNd2):
+    """Stand-in whose frames show a bright bar (a 'bundle') the analyses can find."""
+
+    def read(self, t, channel_index):
+        img = np.zeros((40, 60), np.uint16)
+        img[16:24, 10:50] = 4000
+        return img
+
+
+ANALYSES = {
+    "wave": ("run_wave_analysis", "Glutamate_Wave_Master_Output.xlsx",
+             ["All_Data", "A_Kinematics", "B_Zones_1_3_5", "C_Waterfall", "D_Kymograph"]),
+    "constriction": ("run_constriction_analysis", "ACh_kinematics_output.xlsx",
+                     ["All_Data", "1_Constriction", "2_Axial_Strain", "3_Angular_Bending"]),
+    "kinematics": ("run_kinematics_analysis", "Glutamate_test_kinematics_output.xlsx",
+                   ["Kinematics"]),
+}
+
+
+@pytest.fixture
+def run_analysis(tmp_path, monkeypatch):
+    """Run an analysis through its menu entry on `path`, with every prompt answered."""
+    import matplotlib
+    matplotlib.use("Agg")
+    monkeypatch.setattr(ma.plt, "show", lambda: None)
+    out = tmp_path / "out"
+
+    def _run(analysis, path, input_type):
+        monkeypatch.setattr(ma, "ask_input_type", lambda: input_type)
+        monkeypatch.setattr(ma, "pick_file", lambda *a: str(path))
+        monkeypatch.setattr(ma, "pick_folder", lambda *a: str(path))
+        monkeypatch.setattr(ma, "ask_frame_pattern", lambda names: "")
+        monkeypatch.setattr(ma, "ask_axis_orientation", lambda: "horizontal")
+        monkeypatch.setattr(ma, "get_output_dir", lambda rec: os.makedirs(out) or str(out))
+        getattr(ma, ANALYSES[analysis][0])()
+        return out
+    return _run
+
+
+@pytest.mark.filterwarnings("ignore:Tight layout not applied")  # tiny synthetic frames
+@pytest.mark.parametrize("analysis", ANALYSES)
+def test_an_nd2_run_saves_the_metadata_and_adds_both_sheets(analysis, run_analysis, tmp_path,
+                                                             monkeypatch, capsys):
+    path = tmp_path / "scan.nd2"
+    path.write_bytes(b"")
+    monkeypatch.setattr(ma, "_open_nd2_source", lambda p: BundleNd2(sizes={"T": 4, "Y": 40, "X": 60}))
+
+    out = run_analysis(analysis, path, "file")
+
+    assert "ND2 metadata summary:" in capsys.readouterr().out
+    assert (out / "scan_nd2_metadata.json").is_file()
+    assert len(pd.read_csv(out / "scan_nd2_frame_metadata.csv", encoding="utf-8-sig")) == 4
+    _, workbook, sheets = ANALYSES[analysis]
+    assert pd.ExcelFile(out / workbook).sheet_names == sheets + ["Metadata", "Frame_Metadata"]
+
+
+@pytest.mark.filterwarnings("ignore:Tight layout not applied")  # tiny synthetic frames
+@pytest.mark.parametrize("analysis", ANALYSES)
+def test_a_frame_folder_run_writes_no_metadata_and_keeps_its_workbook(analysis, run_analysis,
+                                                                       tmp_path, write_frames, capsys):
+    bar = np.zeros((40, 60), np.uint8)
+    bar[16:24, 10:50] = 250
+    folder = write_frames(tmp_path / "rec", {f"f_{i}.png": bar for i in range(4)})
+
+    out = run_analysis(analysis, folder, "folder")
+
+    assert "ND2 metadata" not in capsys.readouterr().out
+    assert not any(p.name.endswith(("_nd2_metadata.json", "_nd2_frame_metadata.csv"))
+                   for p in out.iterdir())
+    _, workbook, sheets = ANALYSES[analysis]
+    assert pd.ExcelFile(out / workbook).sheet_names == sheets
+
+
+def test_picking_an_nd2_file_without_nd2_installed_prints_how_to_install_it(tmp_path, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "nd2", None)
+    path = tmp_path / "scan.nd2"
+    path.write_bytes(b"")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "3")
+    monkeypatch.setattr(ma, "ask_input_type", lambda: "file")
+    monkeypatch.setattr(ma, "pick_file", lambda *a: str(path))
+
+    ma.main()                                   # no traceback
+
+    out = capsys.readouterr().out
+    assert "needs the 'nd2' package" in out and "pip install nd2" in out
+
+
+def test_unreadable_per_frame_metadata_is_reported_not_silently_dropped(capsys):
+    class FileWithoutEvents:
+        def events(self):
+            raise RuntimeError("corrupt events block")
+
+    rows = ma._Nd2Source(FileWithoutEvents()).frame_metadata()
+
+    assert rows == []
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "per-frame metadata" in out and "corrupt events block" in out
+
+
+@pytest.mark.parametrize("name,n_frames", SAMPLES.items())
+def test_sample_nd2_metadata_is_saved_and_loads_back_with_readable_mu(name, n_frames, tmp_path):
+    path = os.path.join(ND2_DIR, name)
+    if not os.path.isfile(path):
+        pytest.skip(f"sample ND2 file not found: {path} (set MYOBUNDLE_ND2_DIR)")
+    stem = os.path.splitext(name)[0]
+
+    with open_recording(path, ask_channel=never_asked) as rec:
+        ma.write_nd2_metadata(rec, str(tmp_path))
+        sheets = dict(ma.metadata_sheets(rec))
+
+    text = (tmp_path / f"{stem}_nd2_metadata.json").read_text(encoding="utf-8")
+    data = json.loads(text)
+    assert "�" not in text
+    assert data["text_info"]["date"]
+    assert data["voxel_size"]["x"] == pytest.approx(2.486, abs=1e-3)
+    assert len(data["frame_metadata"]) == n_frames
+    assert "X Coord [µm]" in data["frame_metadata"][0]
+    table = pd.read_csv(tmp_path / f"{stem}_nd2_frame_metadata.csv", encoding="utf-8-sig")
+    assert len(table) == n_frames
+    for column in ("Time [s]", "X Coord [µm]", "Y Coord [µm]", "Z Coord [µm]", "PFS Status"):
+        assert column in table.columns
+    assert any(c.startswith("Laser Power") for c in table.columns)
+    assert any(c.startswith("High Voltage") for c in table.columns)
+    assert len(sheets["Frame_Metadata"]["Time [s]"]) == n_frames
+    assert all(len(str(v)) <= 32767 for v in sheets["Metadata"]["Value"])
