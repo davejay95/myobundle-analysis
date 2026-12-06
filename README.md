@@ -43,7 +43,10 @@ The frame-folder and video tests make their own small files. The ND2 tests read 
 
 ```bash
 MYOBUNDLE_ND2_DIR="/path/to/nd2 samples" python -m pytest -q        # macOS, Linux, Git Bash
-$env:MYOBUNDLE_ND2_DIR = "C:\path\to\nd2 samples"; python -m pytest -q  # PowerShell
+```
+
+```powershell
+$env:MYOBUNDLE_ND2_DIR = "C:\path\to\nd2 samples"; python -m pytest -q
 ```
 
 ## Quick start
