@@ -8,17 +8,17 @@
 
 **Category:** enhancement
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Opening a frame folder returns a Recording that reports the frame count, frame rate, pixel size, source type and display name, and returns frame *i* as a 2-D 8-bit grayscale array read on demand.
-- [ ] Every file with an image extension (`.png .tif .tiff .jpg .jpeg .bmp`, any case) is found, with no file-name pattern required.
-- [ ] Frames are ordered by the numbers in their names (`frame_2` before `frame_10`).
-- [ ] The user sees the frame count and the first and last names and can type a pattern to narrow the set. Pressing Enter keeps all frames.
-- [ ] Fewer than two frames, or a frame whose size differs from frame 0, gives a clear error.
-- [ ] The analyses use the Recording's frame rate (time axis and 3-s smoothing window) and pixel size. The `FPS` and `PIXEL_TO_UM_RATIO` constants are the frame-folder values.
-- [ ] The default output folder for a frame folder is still `results/` inside it.
-- [ ] pytest is in a separate development requirements file, and the frame-folder tests (spec, Testing Decisions) pass.
-- [ ] On the same synthetic frame folder, the CSV output of each analysis matches the output from `main`.
+- [x] Opening a frame folder returns a Recording that reports the frame count, frame rate, pixel size, source type and display name, and returns frame *i* as a 2-D 8-bit grayscale array read on demand.
+- [x] Every file with an image extension (`.png .tif .tiff .jpg .jpeg .bmp`, any case) is found, with no file-name pattern required.
+- [x] Frames are ordered by the numbers in their names (`frame_2` before `frame_10`).
+- [x] The user sees the frame count and the first and last names and can type a pattern to narrow the set. Pressing Enter keeps all frames.
+- [x] Fewer than two frames, or a frame whose size differs from frame 0, gives a clear error.
+- [x] The analyses use the Recording's frame rate (time axis and 3-s smoothing window) and pixel size. The `FPS` and `PIXEL_TO_UM_RATIO` constants are the frame-folder values.
+- [x] The default output folder for a frame folder is still `results/` inside it.
+- [x] pytest is in a separate development requirements file, and the frame-folder tests (spec, Testing Decisions) pass.
+- [x] On the same synthetic frame folder, the CSV output of each analysis matches the output from `main`.
 
 ## Comments
 
@@ -52,3 +52,22 @@ The analyses take frames, frame rate and pixel size from the Recording. The per-
 - Video files, ND2 files and the "folder or file?" prompt (tickets 02 and 03).
 - Any change to analysis maths, figures, output names or columns.
 - README changes (ticket 05).
+
+## Implementation note
+
+> *Written by AI (Claude) on implementing the ticket.*
+
+**What changed** (`myobundle_analysis.py`):
+- New `Recording` class and `open_recording(path, ask_pattern=None)` entry point. A directory opens a frame folder. Any other existing path raises `NotImplementedError` ("ND2 files / Video files are not supported yet"), so tickets 02 and 03 only need to add a branch to the dispatch and a frame-reading function. A missing path raises `FileNotFoundError`.
+- `Recording` holds `n_frames`, `frame(i)` (2-D uint8, read on demand), `fps`, `pixel_size_um`, `source_type` (`"frame folder"`), `display_name` (folder name), `default_output_dir` (`<folder>/results`) and `metadata` (empty for frame folders). It reads frame 0 when opened and checks every later frame's size against frame 0 when that frame is read. Fewer than two frames raises an error when the recording is opened.
+- Frame folders list every `.png .tif .tiff .jpg .jpeg .bmp` file (any case), sorted in natural number order. The loader prints the count and the first and last names, then calls `ask_pattern(names)`. The default, `ask_frame_pattern`, is a tkinter or terminal prompt where Enter keeps all frames. Pattern matching uses `fnmatch` and ignores case, and a pattern that matches nothing gives an error. The existing `cv2.IMREAD_GRAYSCALE` read is kept, so 8-bit and 16-bit behaviour is unchanged.
+- The three PRISM default patterns, `load_image_paths`, `_find_frames`, `read_baseline_frame`, `read_frame` and the `glob` import are removed. `setup_analysis(title)` returns `(recording, axis_orientation, out_dir, frame0)`, and `get_output_dir(recording)` uses `recording.default_output_dir`.
+- The analyses take `fps` and `um_per_px` from the Recording (time axis, 3-s smoothing window, all µm conversions). They no longer read `FPS` or `PIXEL_TO_UM_RATIO` directly.
+
+**Tests:** `tests/test_recording.py` has 13 pytest tests at the `open_recording` seam, and all pass. pytest is listed in `requirements-dev.txt`.
+
+**Equivalence check:** I made a synthetic frame folder of 30 frames (256×256 px, a textured vertical ellipse that drifts and bends up to about 4 px, with a moving intensity wave, named `Tracking_0.png`…`Tracking_29.png`). I ran all three analyses with `main`'s script (from `git show main:myobundle_analysis.py`) and then with this branch's script. Both ran without interaction: Agg backend, `plt.show` patched out, and the folder, pattern, axis and output prompts patched. All three CSVs are byte-identical, every sheet of the three workbooks is equal, and all three figures are produced.
+
+**Left open:**
+- The README still describes the old default file patterns. That is for ticket 05.
+- The "folder or file?" prompt is not added yet (tickets 02 and 03).

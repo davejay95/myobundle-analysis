@@ -14,9 +14,10 @@ HOW TO RUN  (in VS Code)
   2. Run:  python myobundle_analysis.py
   3. Pick an analysis from the menu, select the image folder, choose an output folder.
 
-IMAGE FILE NAMING
-  Each analysis looks for a filename pattern. If no files match the default,
-  you'll be prompted to type a custom one (e.g. *.png or Tracking*.png).
+FRAME FOLDERS
+  Every image in the folder (.png .tif .tiff .jpg .jpeg .bmp) is loaded.
+  You can type an optional pattern (e.g. *_ach_*.png) to narrow the set;
+  pressing Enter keeps all frames.
   Frames are ordered by the numbers in their names (frame_2 before frame_10).
 
 See README.md for the method, sign conventions and outputs.
@@ -24,7 +25,7 @@ See README.md for the method, sign conventions and outputs.
 """
 
 import os
-import glob
+import fnmatch
 import re
 import sys
 from contextlib import contextmanager
@@ -47,8 +48,8 @@ except Exception:
 # ==========================================================================
 # SHARED PARAMETERS  (edit these if your acquisition settings differ)
 # ==========================================================================
-FPS = 15.0                 # frames per second of your recording
-PIXEL_TO_UM_RATIO = 2.49   # microns per pixel
+FPS = 15.0                 # frames per second (used for frame folders; default)
+PIXEL_TO_UM_RATIO = 2.49   # microns per pixel (used for frame folders; default)
 NUM_ZONES = 5              # number of longitudinal zones (used by "wave" analysis)
 
 # Identical Farneback parameters used by every analysis.
@@ -124,6 +125,74 @@ def ask_axis_orientation():
     return "horizontal"
 
 
+# ==========================================================================
+# RECORDING LOADER
+# ==========================================================================
+IMAGE_EXTENSIONS = (".png", ".tif", ".tiff", ".jpg", ".jpeg", ".bmp")
+
+
+class Recording:
+    """One time-lapse acquisition, read one frame at a time.
+
+    Frames are 2-D 8-bit grayscale arrays, read on demand (never all held in
+    memory). Every frame must have the same size as frame 0.
+    """
+
+    def __init__(self, source_type, display_name, n_frames, read_frame,
+                 fps, pixel_size_um, default_output_dir, metadata=None):
+        self.source_type = source_type        # "frame folder" (video / ND2 later)
+        self.display_name = display_name
+        self.n_frames = n_frames
+        self.fps = fps                        # frames per second used by the analyses
+        self.pixel_size_um = pixel_size_um    # µm per pixel used by the analyses
+        self.default_output_dir = default_output_dir
+        self.metadata = metadata if metadata is not None else {}
+        self._read_frame = read_frame
+        if n_frames < 2:
+            raise ValueError(f"'{display_name}' holds {n_frames} frame(s); "
+                             "at least two are needed.")
+        self.shape = self._checked(0, read_frame(0)).shape
+
+    def _checked(self, i, frame):
+        if frame.ndim != 2:
+            raise ValueError(f"Frame {i} of '{self.display_name}' is not a 2-D grayscale image "
+                             f"(got {frame.ndim} dimensions).")
+        if frame.dtype != np.uint8:
+            raise ValueError(f"Frame {i} of '{self.display_name}' is {frame.dtype}, expected uint8.")
+        return frame
+
+    def __len__(self):
+        return self.n_frames
+
+    def frame(self, i):
+        """Return frame i as a 2-D uint8 array."""
+        if not 0 <= i < self.n_frames:
+            raise IndexError(f"Frame {i} is out of range (0..{self.n_frames - 1}).")
+        frame = self._checked(i, self._read_frame(i))
+        if i and frame.shape != self.shape:
+            raise ValueError(f"Frame {i} of '{self.display_name}' is "
+                             f"{frame.shape[1]}x{frame.shape[0]} px, but frame 0 is "
+                             f"{self.shape[1]}x{self.shape[0]} px. All frames must be the same size.")
+        return frame
+
+
+def open_recording(path, ask_pattern=None):
+    """Open a recording from a path and return a Recording.
+
+    A directory is a frame folder. Video files and ND2 files are not supported yet.
+    `ask_pattern(names)` is called with the sorted frame names and returns an
+    optional pattern to narrow them ("" keeps all); it defaults to a user prompt.
+    """
+    path = os.path.normpath(str(path))
+    if os.path.isdir(path):
+        return _open_frame_folder(path, ask_pattern or ask_frame_pattern)
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Recording not found: {path}")
+    if path.lower().endswith(".nd2"):
+        raise NotImplementedError(f"ND2 files are not supported yet: {path}")
+    raise NotImplementedError(f"Video files are not supported yet: {path}")
+
+
 def _natural_key(path):
     """Sort key that compares the numbers in a file name as numbers,
     so frame_2.png comes before frame_10.png."""
@@ -131,60 +200,61 @@ def _natural_key(path):
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
 
 
-def _find_frames(image_dir, pattern):
-    return sorted(glob.glob(os.path.join(image_dir, pattern)), key=_natural_key)
+def _describe_frames(names):
+    return f"{len(names)} frames ({names[0]} ... {names[-1]})" if names else "0 frames"
 
 
-def load_image_paths(image_dir, default_pattern):
-    """Find image frames in a folder, prompting for a pattern if needed."""
-    pattern = default_pattern
-    paths = _find_frames(image_dir, pattern)
-    if not paths:
-        print(f"\nNo images found in '{image_dir}' matching pattern: {pattern}")
-        print("Files present (first 10):")
-        for f in sorted(os.listdir(image_dir))[:10]:
-            print("   ", f)
-        pattern = ask_text("No matches. Enter a filename pattern (wildcards allowed)", "*.png")
-        paths = _find_frames(image_dir, pattern)
-    if not paths:
-        raise ValueError(f"Still no images found in '{image_dir}' with pattern '{pattern}'.")
-    if len(paths) < 2:
-        raise ValueError(f"Only one frame matches '{pattern}'; at least two are needed.")
-    print(f"Successfully identified {len(paths)} frames "
-          f"({os.path.basename(paths[0])} ... {os.path.basename(paths[-1])}).")
-    return paths
+def _open_frame_folder(folder, ask_pattern):
+    names = sorted((f for f in os.listdir(folder)
+                    if f.lower().endswith(IMAGE_EXTENSIONS)
+                    and os.path.isfile(os.path.join(folder, f))),
+                   key=_natural_key)
+    print(f"Found {_describe_frames(names)} in '{folder}'.")
+    if not names:
+        raise ValueError(f"No image files ({', '.join(IMAGE_EXTENSIONS)}) found in '{folder}'.")
+
+    pattern = (ask_pattern(names) or "").strip()
+    if pattern:
+        names = [f for f in names if fnmatch.fnmatch(f.lower(), pattern.lower())]
+        print(f"Pattern '{pattern}' keeps {_describe_frames(names)}.")
+        if not names:
+            raise ValueError(f"No images in '{folder}' match pattern '{pattern}'.")
+
+    paths = [os.path.join(folder, f) for f in names]
+
+    def read(i):
+        frame = cv2.imread(paths[i], cv2.IMREAD_GRAYSCALE)
+        if frame is None:
+            raise ValueError(f"OpenCV failed to read '{names[i]}'. "
+                             "File may be corrupted or 0 bytes.")
+        return frame
+
+    rec = Recording("frame folder", os.path.basename(folder), len(paths), read,
+                    fps=FPS, pixel_size_um=PIXEL_TO_UM_RATIO,
+                    default_output_dir=os.path.join(folder, "results"))
+    print(f"Successfully identified {_describe_frames(names)}.")
+    return rec
 
 
-def read_baseline_frame(path):
-    frame0 = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-    if frame0 is None:
-        raise ValueError(f"CRITICAL ERROR: OpenCV failed to read '{os.path.basename(path)}'. "
-                         "File may be corrupted or 0 bytes.")
-    if frame0.ndim != 2:
-        raise ValueError(f"CRITICAL ERROR: Expected a 2D image, got {frame0.ndim} dimensions.")
-    return frame0
+def ask_frame_pattern(names):
+    """Ask for an optional pattern to narrow a frame folder (Enter keeps all)."""
+    title = "Optional pattern to narrow the frames (e.g. *_ach_*.png); leave empty to keep all"
+    if _HAS_TK:
+        with _hidden_root():
+            val = simpledialog.askstring("Frame pattern", title, initialvalue="")
+        return val or ""
+    return input(f"{title}: ").strip()
 
 
-def read_frame(path, shape):
-    """Read a later frame as grayscale and check it matches frame 0's size."""
-    frame = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-    if frame is None:
-        raise ValueError(f"OpenCV failed to read '{os.path.basename(path)}'. "
-                         "File may be corrupted or 0 bytes.")
-    if frame.shape != shape:
-        raise ValueError(f"'{os.path.basename(path)}' is {frame.shape[1]}x{frame.shape[0]} px, "
-                         f"but frame 0 is {shape[1]}x{shape[0]} px. All frames must be the same size.")
-    return frame
-
-
-def get_output_dir(image_dir):
-    """Choose where to save CSV + plots. Defaults to a 'results' subfolder."""
+def get_output_dir(recording):
+    """Choose where to save CSV + plots. Defaults to the recording's default
+    output folder (a 'results' subfolder for a frame folder)."""
     out = ""
     if _HAS_TK:
         with _hidden_root():
             out = filedialog.askdirectory(
                 title="Select OUTPUT folder (Cancel = use a 'results' subfolder)")
-    out_dir = out or os.path.join(image_dir, "results")
+    out_dir = out or recording.default_output_dir
     os.makedirs(out_dir, exist_ok=True)
     print(f"Output folder: {out_dir}")
     return out_dir
@@ -193,14 +263,19 @@ def get_output_dir(image_dir):
 # ==========================================================================
 # SHARED ANALYSIS HELPERS
 # ==========================================================================
-def setup_analysis(title, default_pattern):
-    """Run the common setup for every analysis: folder -> frames -> axis -> output."""
+def setup_analysis(title):
+    """Run the common setup for every analysis: recording -> axis -> output.
+
+    Returns (recording, axis_orientation, out_dir, frame0)."""
     image_dir = pick_folder(f"Select the IMAGE folder for the {title} analysis")
-    image_paths = load_image_paths(image_dir, default_pattern)
+    recording = open_recording(image_dir)
+    print(f"Recording: {recording.display_name} ({recording.source_type}), "
+          f"{recording.n_frames} frames, {recording.fps:g} fps, "
+          f"{recording.pixel_size_um:g} um/px.")
     axis_orientation = ask_axis_orientation()
-    out_dir = get_output_dir(image_dir)
-    frame0 = read_baseline_frame(image_paths[0])
-    return image_paths, axis_orientation, out_dir, frame0
+    out_dir = get_output_dir(recording)
+    frame0 = recording.frame(0)
+    return recording, axis_orientation, out_dir, frame0
 
 
 def compute_baseline_geometry(frame0):
@@ -273,8 +348,8 @@ def save_fig(fig, out_dir, name):
 # ==========================================================================
 def run_wave_analysis():
     print("\n=== ANALYSIS: Spatiotemporal Calcium Wave (kymograph) ===")
-    image_paths, axis_orientation, out_dir, frame0 = setup_analysis(
-        "WAVE", "C2C12-GCAMP+MN-Chronos+DRG-RCAMP_DIV18_10x_glut_*.png")
+    recording, axis_orientation, out_dir, frame0 = setup_analysis("WAVE")
+    fps, um_per_px = recording.fps, recording.pixel_size_um
 
     # ---- Baseline & spatial map ----
     pts, centroid, axis_vec, norm_vec = compute_baseline_geometry(frame0)
@@ -289,7 +364,7 @@ def run_wave_analysis():
 
     dist_from_bottom = np.dot(pts - centroid, axis_vec) - bottom_proj
     bundle_length_pixels = np.max(dist_from_bottom)
-    bundle_length_um = bundle_length_pixels * PIXEL_TO_UM_RATIO
+    bundle_length_um = bundle_length_pixels * um_per_px
     zone_bins = np.linspace(0, bundle_length_pixels + 1e-5, NUM_ZONES + 1)
 
     print(f"Baseline Length: {bundle_length_um:.2f} um")
@@ -309,12 +384,12 @@ def run_wave_analysis():
     tracked_x, tracked_y = float(midpoint_x), float(midpoint_y)
 
     print("Analyzing kinematics + spatiotemporal wave (this can take several minutes)...")
-    for i in range(1, len(image_paths)):
-        curr_frame = read_frame(image_paths[i], frame0.shape)
+    for i in range(1, recording.n_frames):
+        curr_frame = recording.frame(i)
         flow = farneback(prev_frame, curr_frame)
 
         flow_vector = flow[midpoint_y, midpoint_x]
-        perp_disp_um = np.dot(flow_vector, norm_vec) * PIXEL_TO_UM_RATIO
+        perp_disp_um = np.dot(flow_vector, norm_vec) * um_per_px
         current_linear_disp = (linear_disp_data[-1] + perp_disp_um) if linear_disp_data else perp_disp_um
 
         tracked_x += flow_vector[0]
@@ -337,13 +412,13 @@ def run_wave_analysis():
             for z in range(NUM_ZONES):
                 zone_intensity_data[z].append(0)
 
-        time_data.append(i / FPS)
+        time_data.append(i / fps)
         linear_disp_data.append(current_linear_disp)
         angular_disp_data.append(theta_deg)
         prev_frame = curr_frame
 
     # ---- Smoothing & export ----
-    SMOOTHING_WINDOW = int(round(3.0 * FPS))  # 3.0 s trailing rolling average (45 frames at 15 fps)
+    SMOOTHING_WINDOW = int(round(3.0 * fps))  # 3.0 s trailing rolling average (45 frames at 15 fps)
     smoothed_zones = [
         pd.Series(zone_intensity_data[z]).rolling(window=SMOOTHING_WINDOW, min_periods=1).mean().tolist()
         for z in range(NUM_ZONES)
@@ -439,8 +514,8 @@ def run_wave_analysis():
 # ==========================================================================
 def run_constriction_analysis():
     print("\n=== ANALYSIS: Global Constriction & Axial Strain (ACh) ===")
-    image_paths, axis_orientation, out_dir, frame0 = setup_analysis(
-        "CONSTRICTION", "C2C12-GCAMP+MN-Chronos+DRG-RCAMP_DIV18_10x_ach_*.png")
+    recording, axis_orientation, out_dir, frame0 = setup_analysis("CONSTRICTION")
+    fps, um_per_px = recording.fps, recording.pixel_size_um
 
     pts, centroid, axis_vec, norm_vec = compute_baseline_geometry(frame0)
 
@@ -452,8 +527,8 @@ def run_constriction_analysis():
     p_left = pts[np.argmin(proj_axis)].copy()
     p_mid = centroid.copy()
 
-    baseline_thickness_um = np.linalg.norm(p_top - p_bot) * PIXEL_TO_UM_RATIO
-    baseline_length_um = np.linalg.norm(p_right - p_left) * PIXEL_TO_UM_RATIO
+    baseline_thickness_um = np.linalg.norm(p_top - p_bot) * um_per_px
+    baseline_length_um = np.linalg.norm(p_right - p_left) * um_per_px
     print(f"Baseline Thickness: {baseline_thickness_um:.2f} um")
     print(f"Baseline Length: {baseline_length_um:.2f} um")
 
@@ -467,8 +542,8 @@ def run_constriction_analysis():
         return flow_img[y, x]
 
     print("Analyzing global constriction kinematics (this can take several minutes)...")
-    for i in range(1, len(image_paths)):
-        curr_frame = read_frame(image_paths[i], frame0.shape)
+    for i in range(1, recording.n_frames):
+        curr_frame = recording.frame(i)
         flow = farneback(prev_frame, curr_frame)
         p_top += get_flow(flow, p_top)
         p_bot += get_flow(flow, p_bot)
@@ -476,17 +551,17 @@ def run_constriction_analysis():
         p_left += get_flow(flow, p_left)
         p_mid += get_flow(flow, p_mid)
 
-        current_thickness = np.linalg.norm(p_top - p_bot) * PIXEL_TO_UM_RATIO
+        current_thickness = np.linalg.norm(p_top - p_bot) * um_per_px
         constriction_um = baseline_thickness_um - current_thickness
 
-        current_length = np.linalg.norm(p_right - p_left) * PIXEL_TO_UM_RATIO
+        current_length = np.linalg.norm(p_right - p_left) * um_per_px
         strain_pct = ((baseline_length_um - current_length) / baseline_length_um) * 100
 
-        perp_disp_um = np.dot((p_mid - centroid), norm_vec) * PIXEL_TO_UM_RATIO
+        perp_disp_um = np.dot((p_mid - centroid), norm_vec) * um_per_px
         theta_deg = signed_angle_deg(p_mid[0], p_mid[1], rest_x, rest_y,
                                      axis_orientation, perp_disp_um, baseline_length_um)
 
-        time_data.append(i / FPS)
+        time_data.append(i / fps)
         constriction_data.append(constriction_um)
         strain_data.append(strain_pct)
         angular_disp_data.append(theta_deg)
@@ -532,8 +607,8 @@ def run_constriction_analysis():
 # ==========================================================================
 def run_kinematics_analysis():
     print("\n=== ANALYSIS: Midpoint Radial/Angular Displacement (Glutamate) ===")
-    image_paths, axis_orientation, out_dir, frame0 = setup_analysis(
-        "KINEMATICS", "Tracking*.png")
+    recording, axis_orientation, out_dir, frame0 = setup_analysis("KINEMATICS")
+    fps, um_per_px = recording.fps, recording.pixel_size_um
 
     pts, centroid_f, axis_vec, norm_vec = compute_baseline_geometry(frame0)
     norm_vec = orient_normal(norm_vec, axis_orientation)
@@ -541,7 +616,7 @@ def run_kinematics_analysis():
 
     projections = np.dot(pts - centroid_f, axis_vec)
     bundle_length_pixels = np.max(projections) - np.min(projections)
-    bundle_length_um = bundle_length_pixels * PIXEL_TO_UM_RATIO
+    bundle_length_um = bundle_length_pixels * um_per_px
     print(f"Baseline Tissue Length Inferred: {bundle_length_um:.2f} um")
 
     time_data, linear_disp_data, angular_disp_data = [], [], []
@@ -551,11 +626,11 @@ def run_kinematics_analysis():
     tracked_x, tracked_y = float(midpoint_x), float(midpoint_y)
 
     print("Analyzing kinematics frame by frame (this may take a few minutes)...")
-    for i in range(1, len(image_paths)):
-        curr_frame = read_frame(image_paths[i], frame0.shape)
+    for i in range(1, recording.n_frames):
+        curr_frame = recording.frame(i)
         flow = farneback(prev_frame, curr_frame)
         flow_vector = flow[midpoint_y, midpoint_x]
-        perp_disp_um = np.dot(flow_vector, norm_vec) * PIXEL_TO_UM_RATIO
+        perp_disp_um = np.dot(flow_vector, norm_vec) * um_per_px
         current_linear_disp = (linear_disp_data[-1] + perp_disp_um) if linear_disp_data else perp_disp_um
 
         tracked_x += flow_vector[0]
@@ -563,7 +638,7 @@ def run_kinematics_analysis():
         theta_deg = signed_angle_deg(tracked_x, tracked_y, rest_x, rest_y,
                                      axis_orientation, current_linear_disp, bundle_length_um)
 
-        time_data.append(i / FPS)
+        time_data.append(i / fps)
         linear_disp_data.append(current_linear_disp)
         angular_disp_data.append(theta_deg)
         prev_frame = curr_frame
