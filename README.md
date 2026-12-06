@@ -2,7 +2,7 @@
 
 `myobundle_analysis.py` measures calcium-wave propagation and mechanical deformation (bending, transverse constriction, axial strain) of engineered skeletal-muscle bundles (myobundles) from fluorescence time-lapse image sequences.
 
-It was developed for the PRISM (Proprioceptive Integrated Smart Myobots) triculture platform in the Cullen Laboratory, Department of Neurosurgery, University of Pennsylvania. In PRISM, GCaMP-expressing C2C12 myobundles are innervated by motor neurons (MN). The script works on any image sequence that shows one elongated tissue brighter than its background.
+It was developed for the PRISM (Proprioceptive Integrated Smart Myobots) triculture platform in the Das Laboratory, Department of Neurosurgery, University of Pennsylvania. In PRISM, GCaMP-expressing C2C12 myobundles are innervated by motor neurons (MN). The script works on any image sequence that shows one elongated tissue brighter than its background.
 
 ## Analyses
 
