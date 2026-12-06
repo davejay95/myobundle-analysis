@@ -22,3 +22,20 @@ def write_frames():
             assert cv2.imwrite(os.path.join(folder, name), img), name
         return str(folder)
     return _write
+
+
+@pytest.fixture
+def write_video():
+    """Write a small synthetic colour video (MJPG in AVI, or mp4v in MP4/MOV).
+
+    Takes a path and a list of BGR colours, one per frame; returns the path.
+    """
+    def _write(path, colours, fps=12.0, size=(32, 24)):
+        fourcc = "mp4v" if str(path).lower().endswith((".mp4", ".mov")) else "MJPG"
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*fourcc), fps, size, True)
+        assert writer.isOpened(), path
+        for colour in colours:
+            writer.write(np.full((size[1], size[0], 3), colour, np.uint8))
+        writer.release()
+        return str(path)
+    return _write

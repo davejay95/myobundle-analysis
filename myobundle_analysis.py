@@ -12,13 +12,20 @@ HOW TO RUN  (in VS Code)
          pip install -r requirements.txt
      (tkinter ships with standard Python; on Linux: sudo apt install python3-tk)
   2. Run:  python myobundle_analysis.py
-  3. Pick an analysis from the menu, select the image folder, choose an output folder.
+  3. Pick an analysis from the menu, say whether the recording is a frame folder
+     or a single file, select it, and choose an output folder.
 
 FRAME FOLDERS
   Every image in the folder (.png .tif .tiff .jpg .jpeg .bmp) is loaded.
   You can type an optional pattern (e.g. *_ach_*.png) to narrow the set;
   pressing Enter keeps all frames.
   Frames are ordered by the numbers in their names (frame_2 before frame_10).
+
+VIDEO FILES
+  AVI, MP4, MOV and multi-page TIFF files are read one frame at a time and
+  converted to grayscale. You confirm the frame rate (the file's own value is
+  the default); the pixel size is PIXEL_TO_UM_RATIO. Results go by default to
+  <file name>_results next to the file.
 
 See README.md for the method, sign conventions and outputs.
 ================================================================================
@@ -84,6 +91,40 @@ def pick_folder(prompt_title, must_exist=True):
     return path
 
 
+def pick_file(prompt_title, extensions):
+    """Pick one existing file; the dialog lists files with the given extensions."""
+    if _HAS_TK:
+        patterns = " ".join(f"*{ext}" for ext in extensions)
+        with _hidden_root():
+            path = filedialog.askopenfilename(
+                title=prompt_title,
+                filetypes=[("Recordings (" + patterns + ")", patterns), ("All files", "*.*")])
+        if path:
+            return path
+    path = input(f"\n{prompt_title}\n({' '.join(extensions)})\nEnter file path: ")
+    path = path.strip().strip('"').strip("'")
+    if not os.path.isfile(path):
+        raise ValueError(f"File does not exist: {path}")
+    return path
+
+
+def ask_input_type():
+    """Ask whether the recording is a frame folder or a single file.
+
+    Returns "folder" or "file"."""
+    question = ("Is the recording a frame folder or a single file?\n\n"
+                "Type 1 for a FRAME FOLDER (one image per frame)\n"
+                "Type 2 for a SINGLE FILE (ND2, AVI, MP4, MOV, multi-page TIFF)")
+    if _HAS_TK:
+        with _hidden_root():
+            val = simpledialog.askstring("Recording input", question, initialvalue="1")
+    else:
+        val = input("\n" + question.replace("\n\n", "\n") + "\nEnter 1 or 2 [default: 1]: ").strip()
+    if val and val.strip().lower() in ("2", "file", "single file"):
+        return "file"
+    return "folder"
+
+
 def ask_text(prompt_title, default_value):
     if _HAS_TK:
         with _hidden_root():
@@ -129,6 +170,12 @@ def ask_axis_orientation():
 # RECORDING LOADER
 # ==========================================================================
 IMAGE_EXTENSIONS = (".png", ".tif", ".tiff", ".jpg", ".jpeg", ".bmp")
+RECORDING_FILE_EXTENSIONS = (".nd2", ".avi", ".mp4", ".mov", ".tif", ".tiff")
+
+# Recording.source_type values.
+SOURCE_FRAME_FOLDER = "frame folder"
+SOURCE_VIDEO_FILE = "video file"
+SOURCE_ND2_FILE = "ND2 file"
 
 
 class Recording:
@@ -140,7 +187,7 @@ class Recording:
 
     def __init__(self, source_type, display_name, n_frames, read_frame,
                  fps, pixel_size_um, default_output_dir, metadata=None):
-        self.source_type = source_type        # "frame folder" (video / ND2 later)
+        self.source_type = source_type        # one of the SOURCE_* constants
         self.display_name = display_name
         self.n_frames = n_frames
         self.fps = fps                        # frames per second used by the analyses
@@ -176,12 +223,16 @@ class Recording:
         return frame
 
 
-def open_recording(path, ask_pattern=None):
+def open_recording(path, ask_pattern=None, ask_fps=None):
     """Open a recording from a path and return a Recording.
 
-    A directory is a frame folder. Video files and ND2 files are not supported yet.
-    `ask_pattern(names)` is called with the sorted frame names and returns an
-    optional pattern to narrow them ("" keeps all); it defaults to a user prompt.
+    A directory is a frame folder, an `.nd2` file is an ND2 file (not supported
+    yet), and any other file is a video file (AVI, MP4, MOV, multi-page TIFF).
+    `ask_pattern(names)` is called with the sorted frame names of a frame folder
+    and returns an optional pattern to narrow them ("" keeps all).
+    `ask_fps(default_fps)` is called for a video file with the file's reported
+    frame rate (or `FPS` when the file reports none) and returns the frame rate
+    to use. Both default to user prompts.
     """
     path = os.path.normpath(str(path))
     if os.path.isdir(path):
@@ -190,7 +241,7 @@ def open_recording(path, ask_pattern=None):
         raise FileNotFoundError(f"Recording not found: {path}")
     if path.lower().endswith(".nd2"):
         raise NotImplementedError(f"ND2 files are not supported yet: {path}")
-    raise NotImplementedError(f"Video files are not supported yet: {path}")
+    return _open_video_file(path, ask_fps or ask_video_fps)
 
 
 def _natural_key(path):
@@ -229,10 +280,110 @@ def _open_frame_folder(folder, ask_pattern):
                              "File may be corrupted or 0 bytes.")
         return frame
 
-    rec = Recording("frame folder", os.path.basename(folder), len(paths), read,
+    rec = Recording(SOURCE_FRAME_FOLDER, os.path.basename(folder), len(paths), read,
                     fps=FPS, pixel_size_um=PIXEL_TO_UM_RATIO,
                     default_output_dir=os.path.join(folder, "results"))
     return rec
+
+
+def _open_video_file(path, ask_fps):
+    """Open a video file (or multi-page TIFF) as a Recording."""
+    name = os.path.basename(path)
+    if path.lower().endswith((".tif", ".tiff")):
+        n_frames, read, reported_fps = _tiff_pages(path)
+    else:
+        n_frames, read, reported_fps = _video_frames(path)
+    print(f"Found {n_frames} frames in '{name}'"
+          + (f" (file reports {reported_fps:g} fps)." if reported_fps else "."))
+
+    stem = os.path.splitext(name)[0]
+    rec = Recording(SOURCE_VIDEO_FILE, name, n_frames, read,
+                    fps=reported_fps or FPS, pixel_size_um=PIXEL_TO_UM_RATIO,
+                    default_output_dir=os.path.join(os.path.dirname(path), f"{stem}_results"),
+                    metadata={"reported_fps": reported_fps})
+    # Ask only once the recording is known to be readable.
+    fps = float(ask_fps(rec.fps))
+    if not fps > 0:
+        raise ValueError(f"Frame rate must be a positive number, got {fps}.")
+    rec.fps = fps
+    return rec
+
+
+def _to_gray(frame):
+    return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+
+
+def _video_frames(path):
+    """Frame count, frame reader and reported fps for a video read with OpenCV.
+
+    Frames are decoded one at a time in order. Reading frame i after frame i-1
+    is a single decode; any other order re-opens the file (for an earlier frame)
+    or skips forward, so random access works but sequential access is fastest.
+    """
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        raise ValueError(f"OpenCV could not open '{path}' as a video file.")
+    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    reported_fps = cap.get(cv2.CAP_PROP_FPS) or None
+    if n_frames <= 0:                     # container does not store a count: count by decoding
+        n_frames = 0
+        while cap.grab():
+            n_frames += 1
+    cap.release()
+
+    state = {"cap": None, "next": 0}      # open capture and the index it will return next
+
+    def read(i):
+        if state["cap"] is None or i < state["next"]:
+            if state["cap"] is not None:
+                state["cap"].release()
+            state["cap"], state["next"] = cv2.VideoCapture(path), 0
+        cap = state["cap"]
+        while state["next"] < i:          # skip forward without converting
+            if not cap.grab():
+                break
+            state["next"] += 1
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            raise ValueError(f"Could not read frame {i} of '{os.path.basename(path)}' "
+                             f"(the file reports {n_frames} frames).")
+        state["next"] = i + 1
+        return _to_gray(frame)
+
+    return n_frames, read, reported_fps
+
+
+def _tiff_pages(path):
+    """Frame count, page reader and reported fps (None) for a multi-page TIFF.
+
+    Each page is read on its own with `cv2.imreadmulti(start=i, count=1)`;
+    the whole stack is never loaded. Pages use the same grayscale read as a
+    frame folder, so 16-bit pages are scaled to 8-bit the same way.
+    """
+    n_frames = cv2.imcount(path)
+
+    def read(i):
+        ok, pages = cv2.imreadmulti(path, start=i, count=1, flags=cv2.IMREAD_GRAYSCALE)
+        if not ok or not pages:
+            raise ValueError(f"OpenCV failed to read page {i} of '{os.path.basename(path)}'.")
+        return pages[0]
+
+    return n_frames, read, None
+
+
+def ask_video_fps(default_fps):
+    """Ask the user to confirm the frame rate of a video file."""
+    title = "Frame rate (fps) of the video file"
+    while True:
+        val = ask_text(title, f"{default_fps:g}")
+        try:
+            fps = float(val)
+        except ValueError:
+            fps = 0.0
+        if fps > 0:
+            print(f"Frame rate: {fps:g} fps.")
+            return fps
+        print(f"'{val}' is not a positive number; please enter the frame rate again.")
 
 
 def ask_frame_pattern(names):
@@ -248,7 +399,8 @@ def ask_frame_pattern(names):
 
 def get_output_dir(recording):
     """Choose where to save CSV + plots. Defaults to the recording's default
-    output folder (a 'results' subfolder for a frame folder)."""
+    output folder ('results' inside a frame folder, '<file stem>_results'
+    next to a file)."""
     out = ""
     if _HAS_TK:
         with _hidden_root():
@@ -267,8 +419,12 @@ def setup_analysis(title):
     """Run the common setup for every analysis: recording -> axis -> output.
 
     Returns (recording, axis_orientation, out_dir, frame0)."""
-    image_dir = pick_folder(f"Select the IMAGE folder for the {title} analysis")
-    recording = open_recording(image_dir)
+    if ask_input_type() == "file":
+        path = pick_file(f"Select the RECORDING file for the {title} analysis",
+                         RECORDING_FILE_EXTENSIONS)
+    else:
+        path = pick_folder(f"Select the IMAGE folder for the {title} analysis")
+    recording = open_recording(path)
     print(f"Recording: {recording.display_name} ({recording.source_type}), "
           f"{recording.n_frames} frames, {recording.fps:g} fps, "
           f"{recording.pixel_size_um:g} um/px.")

@@ -1,5 +1,6 @@
 import os
 
+import cv2
 import numpy as np
 import pytest
 
@@ -116,9 +117,8 @@ def test_default_output_folder_is_results_inside_the_frame_folder(tmp_path, writ
     assert os.path.normcase(rec.default_output_dir) == os.path.normcase(str(tmp_path / "rec" / "results"))
 
 
-@pytest.mark.parametrize("name", ["movie.avi", "stack.tif", "scan.ND2"])
-def test_single_files_are_not_supported_yet(tmp_path, name):
-    path = tmp_path / name
+def test_nd2_files_are_not_supported_yet(tmp_path):
+    path = tmp_path / "scan.ND2"
     path.write_bytes(b"")
 
     with pytest.raises(NotImplementedError, match="not supported yet"):
@@ -128,3 +128,117 @@ def test_single_files_are_not_supported_yet(tmp_path, name):
 def test_missing_path_is_an_error(tmp_path):
     with pytest.raises(FileNotFoundError):
         open_recording(str(tmp_path / "nope"), ask_pattern=keep_all)
+
+
+# --------------------------------------------------------------------------
+# Video files
+# --------------------------------------------------------------------------
+def keep_reported_fps(default_fps):
+    return default_fps
+
+
+def test_colour_avi_opens_as_video_file_with_grayscale_frames(tmp_path, write_video):
+    # Pure blue, green and red frames: their grayscale values differ.
+    path = write_video(tmp_path / "movie.avi", [(255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 0, 0)])
+
+    rec = open_recording(path, ask_fps=keep_reported_fps)
+
+    assert rec.n_frames == 4
+    assert rec.source_type == "video file"
+    assert rec.display_name == "movie.avi"
+    frames = [rec.frame(i) for i in range(4)]
+    for f in frames:
+        assert f.ndim == 2 and f.dtype == np.uint8 and f.shape == (24, 32)
+    # OpenCV BGR->gray weights: B 0.114, G 0.587, R 0.299 (MJPG is lossy: allow slack).
+    assert [int(f[12, 16]) for f in frames] == pytest.approx([29, 150, 76, 0], abs=6)
+
+
+@pytest.mark.parametrize("name", ["broken.avi", "broken.tif"])
+def test_unreadable_video_file_is_an_error_before_any_prompt(tmp_path, name):
+    path = tmp_path / name
+    path.write_bytes(b"not a video")
+
+    def never_asked(default_fps):
+        raise AssertionError("FPS prompt shown for an unreadable file")
+
+    with pytest.raises(ValueError):
+        open_recording(str(path), ask_fps=never_asked)
+
+
+def test_reported_fps_is_offered_and_the_confirmed_value_is_used(tmp_path, write_video):
+    path = write_video(tmp_path / "movie.avi", [(0, 0, 0), (50, 50, 50), (99, 99, 99)], fps=12.0)
+    offered = []
+
+    def type_twenty(default_fps):
+        offered.append(default_fps)
+        return 20.0
+
+    rec = open_recording(path, ask_fps=type_twenty)
+
+    assert offered == [pytest.approx(12.0)]
+    assert rec.fps == 20.0
+    assert rec.metadata["reported_fps"] == pytest.approx(12.0)
+
+
+def test_video_file_uses_constant_pixel_size_and_stem_results_folder(tmp_path, write_video):
+    path = write_video(tmp_path / "day1.movie.avi", [(0, 0, 0), (99, 99, 99)])
+
+    rec = open_recording(path, ask_fps=keep_reported_fps)
+
+    assert rec.pixel_size_um == PIXEL_TO_UM_RATIO
+    assert os.path.normcase(rec.default_output_dir) == \
+        os.path.normcase(str(tmp_path / "day1.movie_results"))
+
+
+@pytest.mark.parametrize("name", ["movie.mp4", "movie.MOV"])
+def test_mp4_and_mov_open_as_video_files(tmp_path, write_video, name):
+    path = write_video(tmp_path / name, [(v, v, v) for v in (0, 60, 120, 180, 240)])
+
+    rec = open_recording(path, ask_fps=keep_reported_fps)
+
+    assert rec.n_frames == 5
+    assert rec.source_type == "video file"
+    assert [int(rec.frame(i)[12, 16]) for i in range(5)] == pytest.approx([0, 60, 120, 180, 240], abs=8)
+
+
+def test_frames_can_be_read_out_of_order(tmp_path, write_video):
+    levels = [0, 50, 100, 150, 200, 250]
+    path = write_video(tmp_path / "movie.avi", [(v, v, v) for v in levels])
+    rec = open_recording(path, ask_fps=keep_reported_fps)
+
+    order = [0, 1, 2, 5, 3, 0, 4]
+    got = [int(rec.frame(i)[12, 16]) for i in order]
+
+    assert got == pytest.approx([levels[i] for i in order], abs=6)
+    with pytest.raises(IndexError):
+        rec.frame(6)
+
+
+def test_multi_page_tiff_opens_as_video_file_with_one_frame_per_page(tmp_path):
+    pages = [np.full((20, 30, 3), (v, 0, 0), np.uint8) for v in (10, 100, 200)]   # colour pages
+    pages.append(np.full((20, 30), 7, np.uint8))                                     # gray page
+    path = str(tmp_path / "stack.tiff")
+    assert cv2.imwritemulti(path, pages)
+    offered = []
+
+    rec = open_recording(path, ask_fps=lambda d: offered.append(d) or 9.0)
+
+    assert rec.n_frames == 4
+    assert rec.source_type == "video file"
+    assert offered == [FPS]                       # a TIFF reports no frame rate
+    assert rec.fps == 9.0
+    assert rec.metadata["reported_fps"] is None
+    frames = [rec.frame(i) for i in range(4)]
+    for f in frames:
+        assert f.ndim == 2 and f.dtype == np.uint8 and f.shape == (20, 30)
+    # Lossless: exact BGR->gray of pure blue (0.114 * v), then the gray page.
+    assert [int(f[0, 0]) for f in frames] == [1, 11, 23, 7]
+
+
+def test_16_bit_multi_page_tiff_is_scaled_like_a_frame_folder(tmp_path):
+    path = str(tmp_path / "stack16.tif")
+    assert cv2.imwritemulti(path, [np.full((20, 30), 51200, np.uint16)] * 2)   # 51200 / 256 = 200
+
+    rec = open_recording(path, ask_fps=keep_reported_fps)
+
+    assert [int(rec.frame(i)[0, 0]) for i in range(2)] == [200, 200]

@@ -8,18 +8,18 @@
 
 **Category:** enhancement
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] The setup step asks "frame folder or single file?" and opens the matching dialog, or terminal prompt when tkinter is unavailable.
-- [ ] The file dialog lists `.nd2 .avi .mp4 .mov .tif .tiff` files.
-- [ ] An AVI or MP4 opens as a Recording with the correct frame count, returning 2-D 8-bit grayscale frames. Colour frames are converted to grayscale.
-- [ ] A multi-page TIFF opens as a video-file Recording with one frame per page.
-- [ ] The user is shown the file's reported FPS as the default and can accept it or type another value. The Recording uses the confirmed value.
-- [ ] Pixel size for a video file is `PIXEL_TO_UM_RATIO`.
-- [ ] Frames are read one at a time; the whole video is never loaded into memory.
-- [ ] Cancelling the output dialog for a file input uses `<file stem>_results/` next to the file.
-- [ ] The video tests (spec, Testing Decisions) pass, using small synthetic files generated in the tests.
-- [ ] All three analyses complete on a synthetic AVI.
+- [x] The setup step asks "frame folder or single file?" and opens the matching dialog, or terminal prompt when tkinter is unavailable.
+- [x] The file dialog lists `.nd2 .avi .mp4 .mov .tif .tiff` files.
+- [x] An AVI or MP4 opens as a Recording with the correct frame count, returning 2-D 8-bit grayscale frames. Colour frames are converted to grayscale.
+- [x] A multi-page TIFF opens as a video-file Recording with one frame per page.
+- [x] The user is shown the file's reported FPS as the default and can accept it or type another value. The Recording uses the confirmed value.
+- [x] Pixel size for a video file is `PIXEL_TO_UM_RATIO`.
+- [x] Frames are read one at a time; the whole video is never loaded into memory.
+- [x] Cancelling the output dialog for a file input uses `<file stem>_results/` next to the file.
+- [x] The video tests (spec, Testing Decisions) pass, using small synthetic files generated in the tests.
+- [x] All three analyses complete on a synthetic AVI.
 
 ## Comments
 
@@ -52,3 +52,27 @@ A multi-page TIFF is a video file with one frame per page. For file inputs the d
 - ND2 reading (ticket 03).
 - Pixel-size calibration for video files.
 - Any change to analysis maths or outputs.
+
+## Implementation note
+
+> *Written by AI (Claude) on implementing the ticket.*
+
+**What changed** (`myobundle_analysis.py`):
+- `open_recording(path, ask_pattern=None, ask_fps=None)`: a directory is a frame folder, `.nd2` still raises `NotImplementedError` ("ND2 files are not supported yet", for ticket 03), and any other existing file opens as a video file.
+- Source types are now named constants: `SOURCE_FRAME_FOLDER`, `SOURCE_VIDEO_FILE`, `SOURCE_ND2_FILE` (the string values are `"frame folder"`, `"video file"`, `"ND2 file"`).
+- Video files (AVI, MP4, MOV and any other file OpenCV can open) are read with `cv2.VideoCapture`, one frame per call. Reading frame *i* right after *i−1* decodes one frame. Reading forward skips with `grab()`, and reading an earlier frame re-opens the file and skips forward. The frame count is `CAP_PROP_FRAME_COUNT`; if the container reports none, frames are counted by grabbing once at open. Colour frames are converted with `COLOR_BGR2GRAY`.
+- Multi-page TIFFs (`.tif`/`.tiff` files) are counted with `cv2.imcount` and each page is read on its own with `cv2.imreadmulti(path, start=i, count=1, flags=IMREAD_GRAYSCALE)`. The stack is never loaded whole. The grayscale read is the same one a frame folder uses, so 16-bit pages are scaled to 8-bit the same way (÷256).
+- FPS confirmation: `ask_fps(default_fps)` is injectable. The default is `ask_video_fps`, which reuses `ask_text` (tk dialog or terminal) and asks again until it gets a positive number. The default offered is the file's reported FPS, or `FPS` when the file reports none (TIFF). It is asked only after the recording has opened and frame 0 has been read, so an unreadable file fails before any prompt. `metadata["reported_fps"]` keeps the file's value (`None` for TIFF).
+- For video files the pixel size is `PIXEL_TO_UM_RATIO` and the default output folder is `<file stem>_results` next to the file.
+- Setup: the new `ask_input_type()` asks "frame folder or single file?" (1 = folder, the default; 2 = file). The new `pick_file(title, extensions)` opens a file dialog filtered to `RECORDING_FILE_EXTENSIONS` (`.nd2 .avi .mp4 .mov .tif .tiff`, with an "All files" option), or a terminal path prompt when tkinter is missing. `setup_analysis` uses both. The module docstring describes video input.
+
+**Tests:** `tests/test_recording.py` now has 21 tests, and all pass. The video tests cover a colour MJPG AVI (frame count, 2-D uint8 frames, BGR→gray values), MP4 and MOV (mp4v), FPS offered and confirmed, constant pixel size, the `<stem>_results` default, out-of-order reads, a colour and gray multi-page TIFF (one frame per page, exact gray values, `FPS` offered), a 16-bit TIFF scaled like a frame folder, and unreadable AVI/TIFF files failing before the FPS prompt. The old "single files not supported yet" test now covers ND2 only. A `write_video` fixture is in `conftest.py`.
+
+**End-to-end:** I wrote a synthetic 30-frame, 256×256 colour MJPG AVI at 25 fps (a textured, drifting, bending bundle with a moving intensity wave). All three analyses ran on it through the real setup path, with only the prompts patched: file input, file picker, FPS prompt (25 offered, 15 typed), axis. Terminal fallbacks were used, and the output dialog was left at its default. Results, workbooks and figures went to `bundle_results/` next to the AVI. As a cross-check I saved the same decoded frames as a PNG frame folder and ran all three analyses on it. All three CSVs are byte-identical to the AVI run.
+
+**Left open:**
+- I checked the tkinter dialogs (the input-type question and the filtered file dialog) by reading the code only. The tests and the end-to-end run used the terminal fallbacks. A quick manual run with tkinter is worth doing.
+- `cv2.imreadmulti` with `start`/`count` and `cv2.imcount` need a reasonably recent OpenCV 4.x (tested with 5.1.0). `requirements.txt` still says `opencv-python>=4.5`. The minimum could be raised in ticket 05 if needed.
+- Variable-frame-rate MP4/MOV files may report an approximate frame count. A short read then gives a clear "Could not read frame i" error rather than a silent truncation.
+- A single-page TIFF picked as a file gives the "at least two frames" error.
+- `setup_analysis` still reads frame 0 twice, which for a video re-opens the capture once. This is harmless, so I left it.
