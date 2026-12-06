@@ -703,7 +703,7 @@ def get_output_dir(recording):
 def _repair_key(key):
     """Repair a µ that was mis-decoded in a metadata key ('X Coord [\\ufffdm]'
     or 'X Coord [Âµm]' -> 'X Coord [µm]')."""
-    return str(key).replace("Âµ", "µ").replace("�", "µ")
+    return str(key).replace("Âµ", "µ").replace("[�m", "[µm")
 
 
 def _jsonable(obj):
@@ -779,6 +779,8 @@ def _excel_value(value):
         return value
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     text = _ILLEGAL_EXCEL_CHARS.sub("", text)
+    if text.startswith("="):                 # keep metadata text from becoming a formula
+        text = "'" + text
     if len(text) > EXCEL_CELL_LIMIT:
         note = f" ... [truncated: {len(text)} characters in full; see the JSON file]"
         text = text[:EXCEL_CELL_LIMIT - len(note)] + note
@@ -797,8 +799,8 @@ def metadata_sheets(recording):
     for row in rows:                         # columns in first-seen order
         for k in row:
             frame_table.setdefault(k, None)
-    frame_table = {k: [_excel_value(r.get(k)) for r in rows] for k in frame_table}
-    return [("Metadata", {"Key": [k for k, _ in pairs],
+    frame_table = {_excel_value(k): [_excel_value(r.get(k)) for r in rows] for k in frame_table}
+    return [("Metadata", {"Key": [_excel_value(k) for k, _ in pairs],
                           "Value": [_excel_value(v) for _, v in pairs]}),
             ("Frame_Metadata", frame_table)]
 
@@ -930,7 +932,10 @@ def _run_analysis(title, analyse):
     recording when it ends, even on error."""
     recording, axis_orientation, out_dir, frame0 = setup_analysis(title)
     with recording:
-        write_nd2_metadata(recording, out_dir)
+        try:
+            write_nd2_metadata(recording, out_dir)
+        except OSError as exc:               # a side output must not stop the analysis
+            print(f"WARNING: could not save the ND2 metadata files: {exc}")
         analyse(recording, axis_orientation, out_dir, frame0)
 
 
