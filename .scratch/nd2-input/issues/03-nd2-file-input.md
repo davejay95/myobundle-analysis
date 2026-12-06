@@ -8,20 +8,20 @@
 
 **Category:** enhancement
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `nd2` is added to the requirements and imported only when an ND2 file is opened.
-- [ ] With `nd2` missing, frame folders and video files still work, and picking an ND2 file prints a clear message saying to install `nd2`.
-- [ ] Frames are scaled by 2^(significant bits − 8) and clipped to 0–255. On the sample files a raw 4095 becomes 255.
-- [ ] Pixel size comes from the calibrated X voxel size (about 2.486 µm on the samples).
-- [ ] Frame rate = 1000 / the mean frame interval in ms (15.00 fps on the samples), taken from the time-loop period statistics or else from the per-frame timestamps.
-- [ ] A missing pixel size or frame interval falls back to the constant and prints a warning naming the value used.
-- [ ] The pixel size and frame rate in use are printed.
-- [ ] A single-channel file is used with no prompt. A multi-channel file lists channel names and uses the one the user picks.
-- [ ] More than one position, or more than one Z plane, stops the run with an error naming the dimension.
-- [ ] Frames are read on demand; the file is never loaded whole.
-- [ ] The ND2 tests pass on the two sample files (frame counts 4684 and 4419, 512×512, channel `Al488`). They are skipped when the files are absent, and their folder is set by an environment variable.
-- [ ] The channel, position and Z rules are tested against a stand-in at the ND2 reading boundary.
+- [x] `nd2` is added to the requirements and imported only when an ND2 file is opened.
+- [x] With `nd2` missing, frame folders and video files still work, and picking an ND2 file prints a clear message saying to install `nd2`.
+- [x] Frames are scaled by 2^(significant bits − 8) and clipped to 0–255. On the sample files a raw 4095 becomes 255.
+- [x] Pixel size comes from the calibrated X voxel size (about 2.486 µm on the samples).
+- [x] Frame rate = 1000 / the mean frame interval in ms (15.00 fps on the samples), taken from the time-loop period statistics or else from the per-frame timestamps.
+- [x] A missing pixel size or frame interval falls back to the constant and prints a warning naming the value used.
+- [x] The pixel size and frame rate in use are printed.
+- [x] A single-channel file is used with no prompt. A multi-channel file lists channel names and uses the one the user picks.
+- [x] More than one position, or more than one Z plane, stops the run with an error naming the dimension.
+- [x] Frames are read on demand; the file is never loaded whole.
+- [x] The ND2 tests pass on the two sample files (frame counts 4684 and 4419, 512×512, channel `Al488`). They are skipped when the files are absent, and their folder is set by an environment variable.
+- [x] The channel, position and Z rules are tested against a stand-in at the ND2 reading boundary.
 
 ## Comments
 
@@ -55,3 +55,28 @@ An ND2 file opens as an ND2 Recording:
 - Writing metadata files or Excel sheets (ticket 04). The Recording should still expose the raw metadata so that ticket 04 can use it.
 - Using real timestamps as the time axis.
 - Batch processing of several positions or channels.
+
+## Implementation note
+
+> *Written by AI (Claude) on implementing the ticket.*
+
+**What changed** (`myobundle_analysis.py`):
+- `open_recording(path, ask_pattern=None, ask_fps=None, ask_channel=None)`: an `.nd2` file now opens as an ND2 Recording (`source_type` `"ND2 file"`, default output `<file stem>_results` next to the file). `ask_channel(names)` is injectable like the other prompts. The default is `ask_nd2_channel`, which accepts a channel name or its number and asks again until it gets a valid one. An injected answer that is not a channel name raises `ValueError` listing the channels.
+- The ND2-reading boundary is `_open_nd2_source(path)`. It does the lazy `import nd2` and raises `ImportError` with `pip install nd2` in the message when the import fails, then wraps `nd2.ND2File` in `_Nd2Source`. That class exposes only `sizes`, `significant_bits`, `pixel_size_um` (None unless X is calibrated), `channel_names`, `mean_period_ms` (from `TimeLoop.parameters.periodDiff.avg`), `timestamps_ms()`, `read(t, channel_index)`, `file_metadata()`, `frame_metadata()` and `close()`. Tests replace it with a stand-in.
+- Rules: P > 1 and Z > 1 raise errors that name the dimension (e.g. "holds 2 Z planes (ND2 dimension Z)"). Any other dimension except T/C/Y/X with size > 1 (such as RGB `S`) is also an error. Frames are `read_frame(t)` (with the channel selected when there are several), divided by 2^(bits − 8) and clipped to uint8. `significant_bits` falls back to the in-memory bit depth. The frame rate is 1000 / mean interval, from the period statistics, else the mean step of the `frame_metadata(i)` relative times, else `FPS` with a warning. The pixel size is the calibrated X voxel size, else `PIXEL_TO_UM_RATIO` with a warning. The values used are printed.
+- `Recording.metadata` for ND2 holds `channel`, `significant_bits`, `file` (sizes, attributes, experiment, channels, voxel_size, text_info, metadata, unstructured_metadata, as plain dicts/lists) and `frame_metadata` (`f.events()`, one dict per frame, keys still as `nd2` returns them, so the µ is not yet repaired). Collecting all of this takes about 25 ms on the samples. This is the input for ticket 04.
+
+**Carry-over fixes from the ticket 02 review:**
+1. `Recording.close()` plus `with` support. Each source may pass a `close` callback. A Recording also closes itself if it cannot be created (fewer than 2 frames, an unreadable frame 0), and video/ND2 opening closes the file if a later check or prompt fails. Video's callback releases the `VideoCapture`, and ND2's closes the `ND2File`. Each `run_*_analysis` is now a thin wrapper: `_run_analysis(title, body)` runs setup, then `with recording:` calls the unchanged body (`_wave_analysis`, `_constriction_analysis`, `_kinematics_analysis`). The bodies were moved, not edited. `setup_analysis` closes the recording if the axis or output step fails.
+2. Re-opening a video for an earlier frame checks `isOpened()` and raises "OpenCV could not re-open … Was the file moved or deleted during the run?".
+3. `requirements.txt`: `opencv-python>=4.5.3`. `cv2.imcount` and the `imreadmulti(filename, mats, start, count, flags)` overload first appear in the `imgcodecs.hpp` header at tag 4.5.3 and are absent at 4.5.0–4.5.2 (I checked the header at each release tag on GitHub). `nd2>=0.12` was added (0.12.1 is the version tested).
+
+**Tests:** 41 pass, and 2 more skip when the samples are absent. `tests/test_nd2.py` has the real-file tests (folder from `MYOBUNDLE_ND2_DIR`, defaulting to the maintainer's folder, skipped per file when it is absent). They check frame count, 512×512 uint8 frames, a raw 4095 becoming 255 in frame 0, 2.486 µm, 15.00 fps, `Al488`, 12 bits, the metadata dict, one event row per frame and the output folder. Each test reads 2 frames and runs in under a second. The stand-in tests cover single and multi-channel files, an invalid channel, P and Z errors, 12/10/8-bit scaling with clipping, calibration printing, the timestamp fallback, both constant fallbacks with their warnings, closing, the raw metadata, `nd2` missing (simulated with `sys.modules["nd2"] = None`, for ND2 files and for folders/videos), a fresh import not loading `nd2`, and a non-ND2 `.nd2` file giving a clear `ValueError`. `tests/test_recording.py` drops the "ND2 not supported yet" test and adds two video tests: the file can be deleted after `close()`, and the re-open error.
+
+**End-to-end smoke run:** analysis 3 on `…glut_2_002.nd2`, run through the real setup path with only the prompts patched and matplotlib on Agg. It took 244 s for 4419 frames. It printed 2.4859 µm/px and 15.00 fps (66.66 ms), found a 1618 µm bundle, and wrote 4418 rows with all displacement and angle values non-zero (radial −125…+55 µm, angle −8.8…+0.35°). The CSV, xlsx and PNG were written, and the recording was closed once at the end. Windows reported a working set of about 1.4 GB during the run. I believe this is `nd2`'s memory-mapped file pages, not frames held by the script.
+
+**Left open:**
+- The missing-`nd2` case raises an `ImportError` whose message says to install `nd2`. In an interactive run this appears as the last line of the traceback. There is no separate friendly print.
+- `ask_nd2_channel` (the tk/terminal prompt) was checked by reading the code only.
+- Multi-channel `read_frame` is assumed to return (C, Y, X). This is untested on a real multi-channel file.
+- `NETimeLoop` (non-uniform time loops) is not read for the period, so those files use the per-frame timestamps instead.

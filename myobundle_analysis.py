@@ -27,10 +27,18 @@ VIDEO FILES
   the default); the pixel size is PIXEL_TO_UM_RATIO. Results go by default to
   <file name>_results next to the file.
 
+ND2 FILES  (needs:  pip install nd2)
+  Frames are read one at a time and scaled to 8-bit using the file's real bit
+  depth (12-bit data is divided by 16). Pixel size and frame rate come from the
+  file; if either is missing, the constant below is used and a warning printed.
+  A file with several channels asks which channel to analyse. Files with more
+  than one stage position or Z plane are not supported.
+
 See README.md for the method, sign conventions and outputs.
 ================================================================================
 """
 
+import dataclasses
 import os
 import fnmatch
 import re
@@ -183,10 +191,14 @@ class Recording:
 
     Frames are 2-D 8-bit grayscale arrays, read on demand (never all held in
     memory). Every frame must have the same size as frame 0.
+
+    A Recording may hold an open file; `close()` (or a `with` block) releases
+    it. `close` is the source's optional release callback. It is also called
+    when the Recording cannot be created.
     """
 
     def __init__(self, source_type, display_name, n_frames, read_frame,
-                 fps, pixel_size_um, default_output_dir, metadata=None):
+                 fps, pixel_size_um, default_output_dir, metadata=None, close=None):
         self.source_type = source_type        # one of the SOURCE_* constants
         self.display_name = display_name
         self.n_frames = n_frames
@@ -195,10 +207,33 @@ class Recording:
         self.default_output_dir = default_output_dir
         self.metadata = metadata if metadata is not None else {}
         self._read_frame = read_frame
-        if n_frames < 2:
-            raise ValueError(f"'{display_name}' holds {n_frames} frame(s); "
-                             "at least two are needed.")
-        self.shape = self._checked(0, read_frame(0)).shape
+        self._close = close
+        with self._closed_on_error():
+            if n_frames < 2:
+                raise ValueError(f"'{display_name}' holds {n_frames} frame(s); "
+                                 "at least two are needed.")
+            self.shape = self._checked(0, read_frame(0)).shape
+
+    def close(self):
+        """Release the source's open file, if any. Safe to call more than once
+        (and again after a later read has re-opened a video file)."""
+        if self._close is not None:
+            self._close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
+    @contextmanager
+    def _closed_on_error(self):
+        """Close the recording if the wrapped block raises, then re-raise."""
+        try:
+            yield
+        except BaseException:
+            self.close()
+            raise
 
     def _checked(self, i, frame):
         if frame.ndim != 2:
@@ -223,16 +258,21 @@ class Recording:
         return frame
 
 
-def open_recording(path, ask_pattern=None, ask_fps=None):
+def open_recording(path, ask_pattern=None, ask_fps=None, ask_channel=None):
     """Open a recording from a path and return a Recording.
 
-    A directory is a frame folder, an `.nd2` file is an ND2 file (not supported
-    yet), and any other file is a video file (AVI, MP4, MOV, multi-page TIFF).
+    A directory is a frame folder, an `.nd2` file is an ND2 file, and any other
+    file is a video file (AVI, MP4, MOV, multi-page TIFF).
     `ask_pattern(names)` is called with the sorted frame names of a frame folder
     and returns an optional pattern to narrow them ("" keeps all).
     `ask_fps(default_fps)` is called for a video file with the file's reported
     frame rate (or `FPS` when the file reports none) and returns the frame rate
-    to use. Both default to user prompts.
+    to use. `ask_channel(names)` is called for an ND2 file with more than one
+    channel and returns the name of the channel to analyse. All three default
+    to user prompts.
+
+    The Recording may hold the file open: close it with `close()` or use it
+    in a `with` block.
     """
     path = os.path.normpath(str(path))
     if os.path.isdir(path):
@@ -240,7 +280,7 @@ def open_recording(path, ask_pattern=None, ask_fps=None):
     if not os.path.exists(path):
         raise FileNotFoundError(f"Recording not found: {path}")
     if path.lower().endswith(".nd2"):
-        raise NotImplementedError(f"ND2 files are not supported yet: {path}")
+        return _open_nd2_file(path, ask_channel or ask_nd2_channel)
     return _open_video_file(path, ask_fps or ask_video_fps)
 
 
@@ -291,8 +331,9 @@ def _open_video_file(path, ask_fps):
     name = os.path.basename(path)
     if path.lower().endswith((".tif", ".tiff")):
         n_frames, read, reported_fps = _tiff_pages(path)
+        close = None
     else:
-        n_frames, read, reported_fps = _video_frames(path)
+        n_frames, read, reported_fps, close = _video_frames(path)
     print(f"Found {n_frames} frames in '{name}'"
           + (f" (file reports {reported_fps:g} fps)." if reported_fps else "."))
 
@@ -300,11 +341,12 @@ def _open_video_file(path, ask_fps):
     rec = Recording(SOURCE_VIDEO_FILE, name, n_frames, read,
                     fps=reported_fps or FPS, pixel_size_um=PIXEL_TO_UM_RATIO,
                     default_output_dir=os.path.join(os.path.dirname(path), f"{stem}_results"),
-                    metadata={"reported_fps": reported_fps})
+                    metadata={"reported_fps": reported_fps}, close=close)
     # Ask only once the recording is known to be readable.
-    fps = float(ask_fps(rec.fps))
-    if not fps > 0:
-        raise ValueError(f"Frame rate must be a positive number, got {fps}.")
+    with rec._closed_on_error():
+        fps = float(ask_fps(rec.fps))
+        if not fps > 0:
+            raise ValueError(f"Frame rate must be a positive number, got {fps}.")
     rec.fps = fps
     return rec
 
@@ -314,11 +356,13 @@ def _to_gray(frame):
 
 
 def _video_frames(path):
-    """Frame count, frame reader and reported fps for a video read with OpenCV.
+    """Frame count, frame reader, reported fps and close callback for a video
+    read with OpenCV.
 
     Frames are decoded one at a time in order. Reading frame i after frame i-1
     is a single decode; any other order re-opens the file (for an earlier frame)
     or skips forward, so random access works but sequential access is fastest.
+    The close callback releases the open capture (a later read re-opens it).
     """
     cap = cv2.VideoCapture(path)
     if not cap.isOpened():
@@ -333,11 +377,19 @@ def _video_frames(path):
 
     state = {"cap": None, "next": 0}      # open capture and the index it will return next
 
+    def close():
+        if state["cap"] is not None:
+            state["cap"].release()
+            state["cap"] = None
+
     def read(i):
         if state["cap"] is None or i < state["next"]:
-            if state["cap"] is not None:
-                state["cap"].release()
-            state["cap"], state["next"] = cv2.VideoCapture(path), 0
+            close()
+            cap = cv2.VideoCapture(path)
+            if not cap.isOpened():
+                raise ValueError(f"OpenCV could not re-open '{path}' to read frame {i}. "
+                                 "Was the file moved or deleted during the run?")
+            state["cap"], state["next"] = cap, 0
         cap = state["cap"]
         while state["next"] < i:          # skip forward without converting
             if not cap.grab():
@@ -350,7 +402,7 @@ def _video_frames(path):
         state["next"] = i + 1
         return _to_gray(frame)
 
-    return n_frames, read, reported_fps
+    return n_frames, read, reported_fps, close
 
 
 def _tiff_pages(path):
@@ -369,6 +421,224 @@ def _tiff_pages(path):
         return pages[0]
 
     return n_frames, read, None
+
+
+ND2_INSTALL_MESSAGE = ("Reading ND2 files needs the 'nd2' package, which is not installed.\n"
+                       "Install it with:  pip install nd2")
+
+
+def _open_nd2_file(path, ask_channel):
+    """Open an ND2 file as a Recording; frames are read one at a time with `nd2`.
+
+    Pixel size and frame rate come from the file, each falling back to its
+    constant with a warning. Raw values are divided by 2^(significant bits - 8)
+    and clipped to 0-255. The file stays open until the Recording is closed.
+
+    Recording.metadata holds the raw ND2 metadata: "channel" (name used),
+    "significant_bits", "file" (dict: sizes, attributes, experiment, channels,
+    voxel_size, text_info, metadata, unstructured_metadata) and
+    "frame_metadata" (list of per-frame event dicts, one per frame; keys are
+    as `nd2` returns them, so a garbled µ is not yet repaired).
+    """
+    name = os.path.basename(path)
+    src = _open_nd2_source(path)
+    try:
+        n_frames, channel_index, channel = _nd2_layout(src, name, ask_channel)
+        bits = int(src.significant_bits)
+        pixel_size_um = _nd2_pixel_size(src, name)
+        fps = _nd2_fps(src, name)
+        metadata = {"channel": channel, "significant_bits": bits,
+                    "file": src.file_metadata(), "frame_metadata": src.frame_metadata()}
+    except BaseException:
+        src.close()
+        raise
+    print(f"Found {n_frames} frames in '{name}' (channel {channel}, {bits}-bit).")
+
+    stem = os.path.splitext(name)[0]
+    return Recording(SOURCE_ND2_FILE, name, n_frames,
+                     lambda i: _scale_to_8_bit(src.read(i, channel_index), bits),
+                     fps=fps, pixel_size_um=pixel_size_um,
+                     default_output_dir=os.path.join(os.path.dirname(path), f"{stem}_results"),
+                     metadata=metadata, close=src.close)
+
+
+def _nd2_layout(src, name, ask_channel):
+    """Check the ND2 dimensions and pick the channel.
+
+    Returns (n_frames, channel_index, channel_name)."""
+    sizes = dict(src.sizes)
+    for dim, what in (("P", "stage positions"), ("Z", "Z planes")):
+        if sizes.get(dim, 1) > 1:
+            raise ValueError(f"'{name}' holds {sizes[dim]} {what} (ND2 dimension {dim}). "
+                             f"Only recordings with one {what[:-1]} can be analysed.")
+    unsupported = {d: n for d, n in sizes.items() if d not in "TCYX" and n > 1}
+    if unsupported:
+        dims = ", ".join(f"{d}={n}" for d, n in unsupported.items())
+        raise ValueError(f"'{name}' has unsupported ND2 dimensions: {dims}.")
+
+    names = list(src.channel_names) or ["(unnamed)"]
+    channel = names[0]
+    if len(names) > 1:
+        channel = ask_channel(names)
+        if channel not in names:
+            raise ValueError(f"'{channel}' is not a channel of '{name}' "
+                             f"(channels: {', '.join(names)}).")
+    print(f"Channel: {channel}")
+    return sizes.get("T", 1), names.index(channel), channel
+
+
+def _nd2_pixel_size(src, name):
+    um = src.pixel_size_um
+    if um and um > 0:
+        print(f"Pixel size: {um:.4f} um/px (from the ND2 file).")
+        return float(um)
+    print(f"WARNING: '{name}' has no calibrated pixel size; "
+          f"using PIXEL_TO_UM_RATIO = {PIXEL_TO_UM_RATIO:g} um/px.")
+    return PIXEL_TO_UM_RATIO
+
+
+def _nd2_fps(src, name):
+    """Frame rate = 1000 / mean frame interval (ms), from the time-loop period
+    statistics or else from the per-frame timestamps; FPS when neither exists."""
+    period, origin = src.mean_period_ms, "time-loop period statistics"
+    if not (period and period > 0):
+        steps = np.diff(np.asarray(src.timestamps_ms(), dtype=np.float64))
+        period = float(np.mean(steps)) if steps.size else None
+        origin = "frame timestamps"
+    if period and period > 0:
+        fps = 1000.0 / period
+        print(f"Frame rate: {fps:.2f} fps (mean frame interval {period:.2f} ms, from the {origin}).")
+        return fps
+    print(f"WARNING: '{name}' has no frame interval; using FPS = {FPS:g} fps.")
+    return FPS
+
+
+def _scale_to_8_bit(raw, significant_bits):
+    """Divide raw values by 2^(significant bits - 8) and clip to 0-255."""
+    scaled = np.asarray(raw, dtype=np.float64) / 2.0 ** (significant_bits - 8)
+    return np.clip(scaled, 0, 255).astype(np.uint8)
+
+
+def _open_nd2_source(path):
+    """Open an ND2 file with the `nd2` package (imported here, only when needed)."""
+    try:
+        import nd2
+    except ImportError:
+        raise ImportError(ND2_INSTALL_MESSAGE) from None
+    try:
+        return _Nd2Source(nd2.ND2File(path))
+    except Exception as exc:
+        raise ValueError(f"Could not open '{path}' as an ND2 file: {exc}") from exc
+
+
+def _plain(obj):
+    """Dataclass / named tuple -> dict, so the raw metadata holds no nd2 types."""
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return dataclasses.asdict(obj)
+    if hasattr(obj, "_asdict"):
+        return obj._asdict()
+    return obj
+
+
+class _Nd2Source:
+    """The narrow boundary around an open `nd2.ND2File`.
+
+    Everything the ND2 loader needs from the file goes through these members,
+    so tests can replace the file with a small stand-in:
+    sizes, significant_bits, pixel_size_um, channel_names, mean_period_ms,
+    timestamps_ms(), read(t, channel_index), file_metadata(), frame_metadata(), close().
+    """
+
+    def __init__(self, f):
+        self._f = f
+
+    @property
+    def sizes(self):
+        return dict(self._f.sizes)
+
+    @property
+    def significant_bits(self):
+        a = self._f.attributes
+        return a.bitsPerComponentSignificant or a.bitsPerComponentInMemory
+
+    @property
+    def _channels(self):
+        meta = self._f.metadata
+        return list(meta.channels or []) if meta is not None else []
+
+    @property
+    def pixel_size_um(self):
+        """Calibrated X voxel size in µm, or None when X is not calibrated."""
+        channels = self._channels
+        if not channels or not channels[0].volume.axesCalibrated[0]:
+            return None
+        return self._f.voxel_size().x
+
+    @property
+    def channel_names(self):
+        return [c.channel.name for c in self._channels]
+
+    @property
+    def mean_period_ms(self):
+        """Mean frame interval (ms) from the time loop's period statistics, or None."""
+        for loop in self._f.experiment or []:
+            if loop.type == "TimeLoop":
+                diff = getattr(loop.parameters, "periodDiff", None)
+                return diff.avg if diff is not None else None
+        return None
+
+    def timestamps_ms(self):
+        n = self.sizes.get("T", 1)
+        return [self._f.frame_metadata(i).channels[0].time.relativeTimeMs for i in range(n)]
+
+    def read(self, t, channel_index):
+        raw = self._f.read_frame(t)
+        if raw.ndim == 3:                      # several channels: (C, Y, X)
+            raw = raw[channel_index]
+        return raw
+
+    def file_metadata(self):
+        f = self._f
+        parts = {
+            "sizes": lambda: dict(f.sizes),
+            "attributes": lambda: _plain(f.attributes),
+            "experiment": lambda: [_plain(loop) for loop in f.experiment or []],
+            "channels": lambda: [_plain(c) for c in self._channels],
+            "voxel_size": lambda: _plain(f.voxel_size()),
+            "text_info": lambda: dict(f.text_info or {}),
+            "metadata": lambda: _plain(f.metadata),
+            "unstructured_metadata": lambda: f.unstructured_metadata(),
+        }
+        out = {}
+        for key, get in parts.items():
+            try:
+                out[key] = get()
+            except Exception as exc:           # one unreadable part must not stop the run
+                out[key] = f"<unavailable: {exc}>"
+        return out
+
+    def frame_metadata(self):
+        """Per-frame events table: one dict per frame (time, laser, detector, stage...)."""
+        try:
+            return list(self._f.events())
+        except Exception:
+            return []
+
+    def close(self):
+        self._f.close()
+
+
+def ask_nd2_channel(names):
+    """Ask which channel of a multi-channel ND2 file to analyse; returns its name."""
+    listing = ", ".join(f"{k}) {n}" for k, n in enumerate(names, 1))
+    title = f"ND2 channels: {listing}. Type the channel name or number"
+    while True:
+        val = ask_text(title, names[0]).strip()
+        if val in names:
+            return val
+        if val.isdigit() and 1 <= int(val) <= len(names):
+            return names[int(val) - 1]
+        print(f"'{val}' is not one of the channels ({', '.join(names)}); please try again.")
 
 
 def ask_video_fps(default_fps):
@@ -418,20 +688,30 @@ def get_output_dir(recording):
 def setup_analysis(title):
     """Run the common setup for every analysis: recording -> axis -> output.
 
-    Returns (recording, axis_orientation, out_dir, frame0)."""
+    Returns (recording, axis_orientation, out_dir, frame0). The caller must
+    close the recording; it is closed here if a later setup step fails."""
     if ask_input_type() == "file":
         path = pick_file(f"Select the RECORDING file for the {title} analysis",
                          RECORDING_FILE_EXTENSIONS)
     else:
         path = pick_folder(f"Select the IMAGE folder for the {title} analysis")
     recording = open_recording(path)
-    print(f"Recording: {recording.display_name} ({recording.source_type}), "
-          f"{recording.n_frames} frames, {recording.fps:g} fps, "
-          f"{recording.pixel_size_um:g} um/px.")
-    axis_orientation = ask_axis_orientation()
-    out_dir = get_output_dir(recording)
-    frame0 = recording.frame(0)
+    with recording._closed_on_error():
+        print(f"Recording: {recording.display_name} ({recording.source_type}), "
+              f"{recording.n_frames} frames, {recording.fps:g} fps, "
+              f"{recording.pixel_size_um:g} um/px.")
+        axis_orientation = ask_axis_orientation()
+        out_dir = get_output_dir(recording)
+        frame0 = recording.frame(0)
     return recording, axis_orientation, out_dir, frame0
+
+
+def _run_analysis(title, analyse):
+    """Set up a run, call analyse(recording, axis_orientation, out_dir, frame0),
+    and close the recording when it ends, even on error."""
+    recording, axis_orientation, out_dir, frame0 = setup_analysis(title)
+    with recording:
+        analyse(recording, axis_orientation, out_dir, frame0)
 
 
 def compute_baseline_geometry(frame0):
@@ -504,7 +784,10 @@ def save_fig(fig, out_dir, name):
 # ==========================================================================
 def run_wave_analysis():
     print("\n=== ANALYSIS: Spatiotemporal Calcium Wave (kymograph) ===")
-    recording, axis_orientation, out_dir, frame0 = setup_analysis("WAVE")
+    _run_analysis("WAVE", _wave_analysis)
+
+
+def _wave_analysis(recording, axis_orientation, out_dir, frame0):
     fps, um_per_px = recording.fps, recording.pixel_size_um
 
     # ---- Baseline & spatial map ----
@@ -670,7 +953,10 @@ def run_wave_analysis():
 # ==========================================================================
 def run_constriction_analysis():
     print("\n=== ANALYSIS: Global Constriction & Axial Strain (ACh) ===")
-    recording, axis_orientation, out_dir, frame0 = setup_analysis("CONSTRICTION")
+    _run_analysis("CONSTRICTION", _constriction_analysis)
+
+
+def _constriction_analysis(recording, axis_orientation, out_dir, frame0):
     fps, um_per_px = recording.fps, recording.pixel_size_um
 
     pts, centroid, axis_vec, norm_vec = compute_baseline_geometry(frame0)
@@ -763,7 +1049,10 @@ def run_constriction_analysis():
 # ==========================================================================
 def run_kinematics_analysis():
     print("\n=== ANALYSIS: Midpoint Radial/Angular Displacement (Glutamate) ===")
-    recording, axis_orientation, out_dir, frame0 = setup_analysis("KINEMATICS")
+    _run_analysis("KINEMATICS", _kinematics_analysis)
+
+
+def _kinematics_analysis(recording, axis_orientation, out_dir, frame0):
     fps, um_per_px = recording.fps, recording.pixel_size_um
 
     pts, centroid_f, axis_vec, norm_vec = compute_baseline_geometry(frame0)

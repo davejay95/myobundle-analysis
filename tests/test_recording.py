@@ -117,14 +117,6 @@ def test_default_output_folder_is_results_inside_the_frame_folder(tmp_path, writ
     assert os.path.normcase(rec.default_output_dir) == os.path.normcase(str(tmp_path / "rec" / "results"))
 
 
-def test_nd2_files_are_not_supported_yet(tmp_path):
-    path = tmp_path / "scan.ND2"
-    path.write_bytes(b"")
-
-    with pytest.raises(NotImplementedError, match="not supported yet"):
-        open_recording(str(path), ask_pattern=keep_all)
-
-
 def test_missing_path_is_an_error(tmp_path):
     with pytest.raises(FileNotFoundError):
         open_recording(str(tmp_path / "nope"), ask_pattern=keep_all)
@@ -242,3 +234,24 @@ def test_16_bit_multi_page_tiff_is_scaled_like_a_frame_folder(tmp_path):
     rec = open_recording(path, ask_fps=keep_reported_fps)
 
     assert [int(rec.frame(i)[0, 0]) for i in range(2)] == [200, 200]
+
+
+def test_closing_a_video_recording_releases_the_file(tmp_path, write_video):
+    path = write_video(tmp_path / "movie.avi", [(0, 0, 0), (50, 50, 50), (99, 99, 99)])
+
+    with open_recording(path, ask_fps=keep_reported_fps) as rec:
+        rec.frame(2)
+    os.remove(path)                       # fails on Windows while a capture holds the file
+
+    assert not os.path.exists(path)
+
+
+def test_reading_an_earlier_frame_after_the_video_vanished_is_a_clear_error(tmp_path, write_video):
+    path = write_video(tmp_path / "movie.avi", [(0, 0, 0), (50, 50, 50), (99, 99, 99)])
+    rec = open_recording(path, ask_fps=keep_reported_fps)
+    rec.frame(2)
+    rec.close()
+    os.remove(path)
+
+    with pytest.raises(ValueError, match="could not re-open"):
+        rec.frame(0)
